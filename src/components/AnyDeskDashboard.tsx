@@ -32,7 +32,7 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { Device, OSType } from '../types';
-import { normalizeDeskId } from '../utils/webrtc';
+import { normalizeDeskId, formatDeskId } from '../utils/webrtc';
 import { apiUrl, getServerBaseUrl, isTauriRuntime } from '../utils/serverConfig';
 
 interface AnyDeskDashboardProps {
@@ -251,11 +251,11 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
               </span>
               <div className="bg-[#11131a] border border-slate-800 rounded-xl p-3 flex items-center justify-between">
                 <div className="space-y-0.5">
-                  <span className="font-mono text-2xl font-black text-red-400 tracking-wider">
-                    {localId}
+                  <span dir="ltr" className="font-mono text-2xl font-black text-red-400 tracking-wider inline-block">
+                    {formatDeskId(localId)}
                   </span>
                   <div className="text-[11px] text-slate-400 font-mono">
-                    Alias: <span className="text-slate-200">{alias}</span>
+                    Alias: <span dir="ltr" className="text-slate-200 inline-block">{alias}</span>
                   </div>
                 </div>
 
@@ -327,11 +327,12 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
               <div className="relative">
                 <input
                   type="text"
+                  dir="ltr"
                   value={remoteInput}
                   onChange={(e) => setRemoteInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleQuickConnect('desktop')}
-                  placeholder={isRtl ? 'شناسه ریموت یا نام مستعار (مثال: 489 312 905 یا acc-tehran-01@desk)...' : 'Enter Remote ID or Alias (e.g. 489 312 905)...'}
-                  className={`w-full bg-[#11131a] border rounded-xl px-4 py-3 text-sm font-mono text-white placeholder-slate-500 focus:outline-none shadow-inner ${
+                  placeholder={isRtl ? 'شناسه ریموت (مثال: 489 312 905)...' : 'Enter Remote ID or Alias (e.g. 489 312 905)...'}
+                  className={`w-full bg-[#11131a] border rounded-xl px-4 py-3 text-sm font-mono text-white placeholder-slate-500 focus:outline-none shadow-inner text-left ${
                     isSelfId ? 'border-amber-500 focus:border-amber-400' : 'border-slate-700 focus:border-red-500'
                   }`}
                 />
@@ -399,7 +400,7 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                 </div>
                 <div className="flex flex-wrap gap-2 pt-1">
                   {otherOnlinePeers.map((peer) => {
-                    const peerId = peer.rawId || peer.id;
+                    const peerId = formatDeskId(peer.rawId || peer.id);
                     return (
                       <div
                         key={peer.id}
@@ -414,9 +415,9 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                           className="flex items-center gap-1.5 hover:underline"
                           title={isRtl ? 'اتصال دسکتاپ ریموت' : 'Remote Desktop'}
                         >
-                          <span className="font-mono font-bold">{peerId}</span>
-                          <span className="text-[10px] text-emerald-300/80">
-                            ({peer.alias || 'کلاینت'}{peer.isTauri ? ' • Desktop' : ''})
+                          <span dir="ltr" className="font-mono font-bold inline-block">{peerId}</span>
+                          <span dir="ltr" className="text-[10px] text-emerald-300/80 inline-block">
+                            ({peer.alias || 'client'}{peer.isTauri ? ' • Desktop' : ''})
                           </span>
                         </button>
                         <button
@@ -560,9 +561,9 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                           {device.name}
                         </div>
                         <div className="text-[11px] font-mono text-slate-400 flex items-center gap-1">
-                          <span>{device.id}</span>
+                          <span dir="ltr" className="inline-block">{formatDeskId(device.id)}</span>
                           <span className="text-slate-600">•</span>
-                          <span className="text-slate-400">{device.alias}</span>
+                          <span dir="ltr" className="text-slate-400 inline-block">{device.alias}</span>
                         </div>
                       </div>
                     </div>

@@ -1,5 +1,6 @@
-// Real-time WebRTC Peer Connection, DataChannel & Signaling Client for meh desk
+// Real-time WebRTC Peer Connection, Adaptive Text-Sharp Video & Ultra-Light WebP Relay Client for meh desk
 import { apiUrl, getWebSocketUrl, isTauriRuntime, invokeTauri } from './serverConfig';
+import { QualityPreset, RelayFrameData } from '../types';
 
 export interface SignalingMessage {
   type: string;
@@ -15,6 +16,74 @@ export interface RealSessionStats {
   resolution: string;
 }
 
+export interface StreamQualityProfile {
+  preset: QualityPreset;
+  maxBitrate: number;
+  maxFramerate: number;
+  scaleResolutionDownBy: number;
+  contentHint: 'text' | 'detail';
+  relayMaxWidth: number;
+  relayQuality: number;
+  relayMinIntervalMs: number;
+}
+
+export const STREAM_QUALITY_PROFILES: Record<QualityPreset, StreamQualityProfile> = {
+  auto: {
+    preset: 'auto',
+    maxBitrate: 900_000,
+    maxFramerate: 24,
+    scaleResolutionDownBy: 1.0,
+    contentHint: 'text',
+    relayMaxWidth: 1280,
+    relayQuality: 0.56,
+    relayMinIntervalMs: 140
+  },
+  ultra_low: {
+    preset: 'ultra_low',
+    maxBitrate: 220_000,
+    maxFramerate: 10,
+    scaleResolutionDownBy: 1.25,
+    contentHint: 'text',
+    relayMaxWidth: 1152,
+    relayQuality: 0.48,
+    relayMinIntervalMs: 220
+  },
+  speed: {
+    preset: 'speed',
+    maxBitrate: 480_000,
+    maxFramerate: 18,
+    scaleResolutionDownBy: 1.1,
+    contentHint: 'text',
+    relayMaxWidth: 1280,
+    relayQuality: 0.58,
+    relayMinIntervalMs: 150
+  },
+  balanced: {
+    preset: 'balanced',
+    maxBitrate: 1_100_000,
+    maxFramerate: 30,
+    scaleResolutionDownBy: 1.0,
+    contentHint: 'detail',
+    relayMaxWidth: 1366,
+    relayQuality: 0.68,
+    relayMinIntervalMs: 110
+  },
+  best: {
+    preset: 'best',
+    maxBitrate: 2_800_000,
+    maxFramerate: 60,
+    scaleResolutionDownBy: 1.0,
+    contentHint: 'detail',
+    relayMaxWidth: 1600,
+    relayQuality: 0.78,
+    relayMinIntervalMs: 85
+  }
+};
+
+export function getQualityProfile(preset: QualityPreset): StreamQualityProfile {
+  return STREAM_QUALITY_PROFILES[preset] || STREAM_QUALITY_PROFILES.auto;
+}
+
 export function normalizeDeskId(id: string | null | undefined): string {
   if (!id) return '';
   return id
@@ -26,11 +95,21 @@ export function normalizeDeskId(id: string | null | undefined): string {
     .toLowerCase();
 }
 
+export function formatDeskId(id: string | null | undefined): string {
+  if (!id) return '';
+  const digits = normalizeDeskId(id);
+  if (/^\d{9}$/.test(digits)) {
+    return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`;
+  }
+  return id.toString().trim();
+}
+
 export class WebRtcClient {
   private ws: WebSocket | null = null;
   private peerConnection: RTCPeerConnection | null = null;
   private dataChannel: RTCDataChannel | null = null;
   private localId: string;
+  private rawLocalId: string;
   private targetId: string | null = null;
   private isHost: boolean = false;
   private localStream: MediaStream | null = null;
@@ -38,6 +117,9 @@ export class WebRtcClient {
   private activeMode: 'desktop' | 'file' | 'terminal' = 'desktop';
 
   private onRemoteStreamCallback: ((stream: MediaStream) => void) | null = null;
+  private onRelayFrameCallback: ((frame: RelayFrameData) => void) | null = null;
+  private onTransportModeCallback: ((mode: 'webrtc' | 'relay') => void) | null = null;
+  private onQualityChangeCallback: ((preset: QualityPreset) => void) | null = null;
   private onDataMessageCallback: ((data: any) => void) | null = null;
   private onRemoteInputCallback: ((input: any) => void) | null = null;
   private onConnectionStatusCallback: ((status: string, details?: any) => void) | null = null;
@@ -62,8 +144,34 @@ export class WebRtcClient {
   private inputSeq = 0;
   private seenInputKeys: string[] = [];
 
+  // Adaptive Quality & Lightweight WebP/JPEG Relay State
+  private currentQuality: QualityPreset = 'auto';
+  private transportMode: 'webrtc' | 'relay' = 'webrtc';
+  private manualRelayMode = false;
+  private relayActive = false;
+  private relayTimer: any = null;
+  private relayVideoEl: HTMLVideoElement | null = null;
+  private relayCanvas: HTMLCanvasElement | null = null;
+  private relayDiffCanvas: HTMLCanvasElement | null = null;
+  private relayPrevSample: Uint8ClampedArray | null = null;
+  private relaySeq = 0;
+  private relayInFlight = false;
+  private relayLastSentAt = 0;
+  private relayForceNextFrame = false;
+  private relayWebpSupported: boolean | null = null;
+  private webrtcFallbackTimer: any = null;
+  private hasReceivedWebRtcVideo = false;
+
+  // Viewer-side real relay stats tracking
+  private relayFramesWindow: Array<{ time: number; bytes: number }> = [];
+  private relayLastWidth = 0;
+  private relayLastHeight = 0;
+  private relayLastFormat = 'WEBP';
+  private relayLastRttMs = 0;
+
   constructor(localId: string) {
     this.localId = normalizeDeskId(localId);
+    this.rawLocalId = formatDeskId(localId);
     this.loadIceServers();
     this.initWebSocket();
   }
@@ -138,6 +246,7 @@ export class WebRtcClient {
       JSON.stringify({
         type: 'register',
         id: this.localId,
+        rawId: this.rawLocalId,
         alias: localStorage.getItem('mehdesk_alias') || `${this.localId}@desk`,
         isHost: this.isHost,
         isTauri: isTauriRuntime(),
@@ -150,6 +259,7 @@ export class WebRtcClient {
 
   public updateLocalId(newId: string) {
     this.localId = normalizeDeskId(newId);
+    this.rawLocalId = formatDeskId(newId);
     this.sendRegistration();
   }
 
@@ -238,6 +348,20 @@ export class WebRtcClient {
     };
 
     pc.ontrack = (event) => {
+      if (event.track?.kind === 'video') {
+        this.hasReceivedWebRtcVideo = true;
+        this.clearWebRtcFallbackWatchdog();
+        // If user didn't lock manual relay mode, cleanly return to WebRTC P2P when video arrives
+        if (!this.manualRelayMode && this.transportMode === 'relay' && this.targetId) {
+          this.setTransportMode('webrtc');
+          this.sendSignal({
+            type: 'relay_mode',
+            targetId: this.targetId,
+            enabled: false,
+            preset: this.currentQuality
+          });
+        }
+      }
       if (event.streams && event.streams[0]) {
         this.remoteMediaStream = event.streams[0];
         this.onRemoteStreamCallback?.(event.streams[0]);
@@ -249,7 +373,7 @@ export class WebRtcClient {
         if (!alreadyHas) {
           this.remoteMediaStream.addTrack(event.track);
         }
-        this.onRemoteStreamCallback?.(this.remoteMediaStream);
+        this.onRemoteStreamCallback?.(new MediaStream(this.remoteMediaStream.getTracks()));
       }
     };
 
@@ -267,8 +391,14 @@ export class WebRtcClient {
         } catch {
           // ignore
         }
-        this.onConnectionStatusCallback?.('connecting', 'تلاش مجدد جهت اتصال مستقیم P2P...');
+        if (!this.isHost && this.activeMode === 'desktop' && this.targetId) {
+          this.activateRelayFallback('ultra_low');
+        }
+        this.onConnectionStatusCallback?.('connecting', 'نت ناپایدار یا UDP مسدود است — فعال‌سازی حالت فوق‌سبک...');
       } else if (pc.connectionState === 'disconnected') {
+        if (!this.isHost && this.activeMode === 'desktop' && this.targetId && !this.hasReceivedWebRtcVideo) {
+          this.activateRelayFallback('ultra_low');
+        }
         this.onConnectionStatusCallback?.('connecting', 'اتصال موقتاً ناپایدار شد، در حال بازیابی...');
       }
     };
@@ -279,6 +409,9 @@ export class WebRtcClient {
           pc.restartIce();
         } catch {
           // ignore
+        }
+        if (!this.isHost && this.activeMode === 'desktop' && this.targetId) {
+          this.activateRelayFallback('ultra_low');
         }
       }
     };
@@ -315,6 +448,10 @@ export class WebRtcClient {
       if (this.seenInputKeys.length > 200) {
         this.seenInputKeys.shift();
       }
+    }
+    // Wake up lightweight frame relay immediately when user clicks or types so UI feels snappy
+    if (this.relayActive) {
+      this.relayForceNextFrame = true;
     }
     this.onRemoteInputCallback?.(msg);
   }
@@ -368,12 +505,37 @@ export class WebRtcClient {
         if (msg.accepted) {
           this.targetId = normalizeDeskId(msg.hostId || this.targetId);
           this.activeMode = msg.mode || this.activeMode;
+          this.hasReceivedWebRtcVideo = false;
           this.onConnectionStatusCallback?.('accepted', {
             permissions: msg.permissions,
             mode: msg.mode || 'desktop',
-            hostIsTauri: !!msg.hostIsTauri
+            hostIsTauri: !!msg.hostIsTauri,
+            hostHasStream: !!msg.hostHasStream,
+            hostCanShareScreen: msg.hostCanShareScreen !== false,
+            hostPlatform: msg.hostPlatform || 'web'
           });
           await this.createOffer(msg.mode || 'desktop');
+
+          // Auto-fallback watchdog: if WebRTC UDP is blocked or too slow on poor networks, switch seamlessly to lightweight WebP relay
+          if ((msg.mode || 'desktop') === 'desktop' && msg.hostCanShareScreen !== false) {
+            this.startWebRtcFallbackWatchdog();
+          }
+          // Sync initial quality preset to host immediately
+          if (this.targetId) {
+            this.sendSignal({
+              type: 'stream_quality',
+              targetId: this.targetId,
+              preset: this.currentQuality
+            });
+            if (this.manualRelayMode) {
+              this.sendSignal({
+                type: 'relay_mode',
+                targetId: this.targetId,
+                enabled: true,
+                preset: this.currentQuality
+              });
+            }
+          }
         } else {
           this.onConnectionStatusCallback?.('rejected', msg.reason || 'درخواست اتصال توسط کاربر مقصد رد شد.');
         }
@@ -387,6 +549,8 @@ export class WebRtcClient {
 
       case 'session_end':
       case 'viewer_disconnected': {
+        this.stopRelayCapture();
+        this.clearWebRtcFallbackWatchdog();
         if (this.peerConnection) {
           this.peerConnection.close();
           this.peerConnection = null;
@@ -411,27 +575,61 @@ export class WebRtcClient {
       }
 
       case 'signal_offer': {
-        this.targetId = normalizeDeskId(msg.senderId);
-        if (!this.peerConnection || this.peerConnection.connectionState === 'closed') {
+        const incomingSender = normalizeDeskId(msg.senderId);
+        const peerChanged = this.targetId && this.targetId !== incomingSender;
+        this.targetId = incomingSender;
+
+        const needsFreshPc =
+          !this.peerConnection ||
+          peerChanged ||
+          this.peerConnection.connectionState === 'closed' ||
+          this.peerConnection.connectionState === 'failed' ||
+          this.peerConnection.connectionState === 'disconnected';
+
+        if (needsFreshPc) {
+          if (this.peerConnection) {
+            try {
+              this.peerConnection.close();
+            } catch {
+              // ignore
+            }
+          }
+          this.iceCandidatesQueue = [];
           this.peerConnection = this.createPeerConnection();
         }
 
-        if (this.localStream) {
-          const senders = this.peerConnection.getSenders();
-          this.localStream.getTracks().forEach((track) => {
-            const sender = senders.find((s) => s.track?.kind === track.kind);
-            if (sender) {
-              sender.replaceTrack(track);
-            } else {
-              this.peerConnection?.addTrack(track, this.localStream!);
-            }
-          });
-        }
-
+        // Unified Plan CRITICAL ORDER: setRemoteDescription FIRST so transceivers from offer exist
         await this.peerConnection.setRemoteDescription(new RTCSessionDescription(msg.offer));
         await this.flushIceCandidatesQueue();
+
+        // Bind localStream tracks directly onto matching offer transceivers (flips recvonly -> sendonly cleanly)
+        if (this.localStream) {
+          const transceivers = this.peerConnection.getTransceivers();
+          for (const track of this.localStream.getTracks()) {
+            const matching = transceivers.find(
+              (t) =>
+                (t.receiver?.track?.kind === track.kind || t.sender?.track?.kind === track.kind) &&
+                t.direction !== 'stopped'
+            );
+            if (matching) {
+              if (matching.direction === 'recvonly' || matching.direction === 'inactive') {
+                matching.direction = 'sendonly';
+              }
+              if (typeof (matching.sender as any).setStreams === 'function') {
+                (matching.sender as any).setStreams(this.localStream);
+              }
+              await matching.sender.replaceTrack(track);
+            } else {
+              this.peerConnection.addTrack(track, this.localStream);
+            }
+          }
+        }
+
         const answer = await this.peerConnection.createAnswer();
         await this.peerConnection.setLocalDescription(answer);
+
+        // Apply crisp-text / low-bandwidth encoding parameters immediately
+        this.applyLocalStreamQuality(this.currentQuality).catch(() => {});
 
         this.sendSignal({
           type: 'signal_answer',
@@ -470,6 +668,80 @@ export class WebRtcClient {
         break;
       }
 
+      case 'stream_quality': {
+        if (msg.preset) {
+          this.currentQuality = msg.preset as QualityPreset;
+          this.onQualityChangeCallback?.(this.currentQuality);
+          await this.applyLocalStreamQuality(this.currentQuality);
+        }
+        break;
+      }
+
+      case 'relay_mode': {
+        if (msg.senderId) {
+          this.targetId = normalizeDeskId(msg.senderId);
+        }
+        if (msg.preset) {
+          this.currentQuality = msg.preset as QualityPreset;
+          this.onQualityChangeCallback?.(this.currentQuality);
+        }
+        if (msg.enabled) {
+          this.setTransportMode('relay');
+          this.startRelayCapture();
+        } else {
+          this.stopRelayCapture();
+          this.setTransportMode('webrtc');
+        }
+        break;
+      }
+
+      case 'screen_frame': {
+        if (typeof msg.data === 'string' && msg.data.startsWith('data:image/')) {
+          const now = Date.now();
+          const byteSize = Number(msg.byteSize) || Math.round(msg.data.length * 0.75);
+          this.relayFramesWindow.push({ time: now, bytes: byteSize });
+          const cutoff = now - 3000;
+          while (this.relayFramesWindow.length > 0 && this.relayFramesWindow[0].time < cutoff) {
+            this.relayFramesWindow.shift();
+          }
+          this.relayLastWidth = Number(msg.w) || this.relayLastWidth;
+          this.relayLastHeight = Number(msg.h) || this.relayLastHeight;
+          this.relayLastFormat = String(msg.format || 'WEBP').toUpperCase();
+          if (this.transportMode !== 'relay') {
+            this.setTransportMode('relay');
+          }
+          this.onConnectionStatusCallback?.('connected');
+          this.onRelayFrameCallback?.({
+            dataUrl: msg.data,
+            width: this.relayLastWidth,
+            height: this.relayLastHeight,
+            byteSize,
+            format: this.relayLastFormat,
+            seq: Number(msg.seq) || 0,
+            ts: Number(msg.ts) || now
+          });
+          // Send immediate lightweight ACK so host adapts frame rate smoothly to real link speed
+          const sender = normalizeDeskId(msg.senderId || this.targetId || '');
+          if (sender) {
+            this.sendSignal({
+              type: 'screen_frame_ack',
+              targetId: sender,
+              seq: msg.seq,
+              ts: msg.ts
+            });
+          }
+        }
+        break;
+      }
+
+      case 'screen_frame_ack': {
+        this.relayInFlight = false;
+        if (typeof msg.ts === 'number') {
+          this.relayLastRttMs = Math.max(1, Math.min(5000, Date.now() - msg.ts));
+        }
+        break;
+      }
+
       case 'clipboard_sync':
       case 'file_list_request':
       case 'file_list_response':
@@ -482,6 +754,7 @@ export class WebRtcClient {
       case 'terminal_output':
       case 'whiteboard_draw':
       case 'chat_message':
+      case 'permissions_update':
       case 'session_control': {
         this.onDataMessageCallback?.(msg);
         break;
@@ -521,7 +794,8 @@ export class WebRtcClient {
     accepted: boolean,
     permissions?: any,
     mode: 'desktop' | 'file' | 'terminal' = 'desktop',
-    reason?: string
+    reason?: string,
+    hostMeta?: { hostHasStream?: boolean; hostCanShareScreen?: boolean; hostPlatform?: string }
   ) {
     const cleanRequester = normalizeDeskId(requesterId);
     if (accepted) {
@@ -535,7 +809,10 @@ export class WebRtcClient {
       accepted,
       permissions,
       mode,
-      reason
+      reason,
+      hostHasStream: hostMeta?.hostHasStream ?? !!this.localStream,
+      hostCanShareScreen: hostMeta?.hostCanShareScreen ?? true,
+      hostPlatform: hostMeta?.hostPlatform || (isTauriRuntime() ? 'tauri' : 'web')
     });
   }
 
@@ -543,16 +820,46 @@ export class WebRtcClient {
     this.localStream = stream;
     this.isHost = !!stream;
 
-    if (this.peerConnection && stream) {
-      const senders = this.peerConnection.getSenders();
-      stream.getTracks().forEach((track) => {
-        const sender = senders.find((s) => s.track?.kind === track.kind);
-        if (sender) {
-          sender.replaceTrack(track);
-        } else {
-          this.peerConnection?.addTrack(track, stream);
+    if (!stream) {
+      this.stopRelayCapture();
+    }
+
+    if (stream) {
+      // Prioritize text sharpness from frame 1 (like AnyDesk DeskRT)
+      const profile = getQualityProfile(this.currentQuality);
+      stream.getVideoTracks().forEach((track) => {
+        try {
+          if ('contentHint' in track) {
+            (track as any).contentHint = profile.contentHint;
+          }
+        } catch {
+          // ignore
         }
       });
+    }
+
+    if (this.peerConnection && stream) {
+      const transceivers = this.peerConnection.getTransceivers();
+      for (const track of stream.getTracks()) {
+        const matching = transceivers.find(
+          (t) =>
+            (t.receiver?.track?.kind === track.kind || t.sender?.track?.kind === track.kind) &&
+            t.direction !== 'stopped'
+        );
+        if (matching) {
+          if (matching.direction === 'recvonly' || matching.direction === 'inactive') {
+            matching.direction = 'sendonly';
+          }
+          if (typeof (matching.sender as any).setStreams === 'function') {
+            (matching.sender as any).setStreams(stream);
+          }
+          await matching.sender.replaceTrack(track);
+        } else {
+          this.peerConnection.addTrack(track, stream);
+        }
+      }
+
+      await this.applyLocalStreamQuality(this.currentQuality);
 
       if (this.targetId && this.peerConnection.signalingState === 'stable') {
         try {
@@ -569,7 +876,284 @@ export class WebRtcClient {
       }
     }
 
+    // If relay mode was already requested before stream started, begin streaming lightweight frames now
+    if (stream && this.relayActive) {
+      this.startRelayCapture();
+    }
+
     await this.sendRegistration();
+  }
+
+  // Real WebRTC encoder tuning: bitrate cap, FPS cap, text contentHint, maintain-resolution
+  public async applyLocalStreamQuality(preset: QualityPreset) {
+    this.currentQuality = preset;
+    const profile = getQualityProfile(preset);
+
+    if (this.localStream) {
+      this.localStream.getVideoTracks().forEach((track) => {
+        try {
+          if ('contentHint' in track) {
+            (track as any).contentHint = profile.contentHint;
+          }
+        } catch {
+          // ignore
+        }
+      });
+    }
+
+    if (this.peerConnection) {
+      const senders = this.peerConnection.getSenders();
+      for (const sender of senders) {
+        if (sender.track && sender.track.kind === 'video') {
+          try {
+            const params = sender.getParameters();
+            if (!params.encodings || params.encodings.length === 0) {
+              params.encodings = [{}];
+            }
+            params.encodings[0].maxBitrate = profile.maxBitrate;
+            params.encodings[0].maxFramerate = profile.maxFramerate;
+            params.encodings[0].scaleResolutionDownBy = profile.scaleResolutionDownBy;
+            // CRITICAL for readable UI/text on low bandwidth: keep resolution crisp, drop FPS instead of blurring text
+            (params as any).degradationPreference = 'maintain-resolution';
+            await sender.setParameters(params);
+          } catch {
+            try {
+              const params = sender.getParameters();
+              if (!params.encodings || params.encodings.length === 0) {
+                params.encodings = [{}];
+              }
+              params.encodings[0].maxBitrate = profile.maxBitrate;
+              params.encodings[0].maxFramerate = profile.maxFramerate;
+              await sender.setParameters(params);
+            } catch {
+              // ignore
+            }
+          }
+        }
+      }
+    }
+
+    if (this.relayActive) {
+      this.relayForceNextFrame = true;
+    }
+  }
+
+  public requestStreamQuality(preset: QualityPreset) {
+    this.currentQuality = preset;
+    if (this.targetId) {
+      this.sendSignal({
+        type: 'stream_quality',
+        targetId: this.targetId,
+        preset
+      });
+    }
+  }
+
+  public requestRelayMode(enabled: boolean, preset?: QualityPreset) {
+    this.manualRelayMode = enabled;
+    if (preset) {
+      this.currentQuality = preset;
+    }
+    this.setTransportMode(enabled ? 'relay' : 'webrtc');
+    if (this.targetId) {
+      this.sendSignal({
+        type: 'relay_mode',
+        targetId: this.targetId,
+        enabled,
+        preset: this.currentQuality
+      });
+    }
+  }
+
+  private activateRelayFallback(preset: QualityPreset = 'ultra_low') {
+    if (!this.targetId) return;
+    this.setTransportMode('relay');
+    this.sendSignal({
+      type: 'relay_mode',
+      targetId: this.targetId,
+      enabled: true,
+      preset
+    });
+  }
+
+  private setTransportMode(mode: 'webrtc' | 'relay') {
+    if (this.transportMode !== mode) {
+      this.transportMode = mode;
+      this.onTransportModeCallback?.(mode);
+    }
+  }
+
+  private startWebRtcFallbackWatchdog() {
+    this.clearWebRtcFallbackWatchdog();
+    this.webrtcFallbackTimer = setTimeout(() => {
+      if (this.destroyed || this.isHost || this.activeMode !== 'desktop') return;
+      if (!this.hasReceivedWebRtcVideo && this.targetId) {
+        console.info('[WebRTC] Video track did not arrive within 5.5s — engaging automatic ultra-light WebP relay fallback.');
+        this.activateRelayFallback(this.currentQuality === 'best' ? 'speed' : this.currentQuality);
+      }
+    }, 5500);
+  }
+
+  private clearWebRtcFallbackWatchdog() {
+    if (this.webrtcFallbackTimer) {
+      clearTimeout(this.webrtcFallbackTimer);
+      this.webrtcFallbackTimer = null;
+    }
+  }
+
+  private checkWebpSupport(): boolean {
+    if (this.relayWebpSupported !== null) return this.relayWebpSupported;
+    try {
+      const c = document.createElement('canvas');
+      c.width = 4;
+      c.height = 4;
+      this.relayWebpSupported = c.toDataURL('image/webp', 0.5).startsWith('data:image/webp');
+    } catch {
+      this.relayWebpSupported = false;
+    }
+    return this.relayWebpSupported;
+  }
+
+  private startRelayCapture() {
+    this.relayActive = true;
+    this.relayInFlight = false;
+    this.relayPrevSample = null;
+    this.relayForceNextFrame = true;
+
+    if (!this.localStream) return;
+
+    if (!this.relayVideoEl) {
+      const v = document.createElement('video');
+      v.muted = true;
+      v.playsInline = true;
+      v.autoplay = true;
+      this.relayVideoEl = v;
+    }
+    if (this.relayVideoEl.srcObject !== this.localStream) {
+      this.relayVideoEl.srcObject = this.localStream;
+      this.relayVideoEl.play().catch(() => {});
+    }
+
+    if (!this.relayCanvas) {
+      this.relayCanvas = document.createElement('canvas');
+    }
+    if (!this.relayDiffCanvas) {
+      this.relayDiffCanvas = document.createElement('canvas');
+      this.relayDiffCanvas.width = 32;
+      this.relayDiffCanvas.height = 18;
+    }
+
+    if (this.relayTimer) {
+      clearTimeout(this.relayTimer);
+      this.relayTimer = null;
+    }
+
+    const tick = () => {
+      if (!this.relayActive || this.destroyed || !this.localStream || !this.targetId) return;
+      const profile = getQualityProfile(this.currentQuality);
+      this.captureAndSendRelayFrame(profile);
+      const nextDelay = this.relayForceNextFrame ? 50 : profile.relayMinIntervalMs;
+      this.relayTimer = setTimeout(tick, nextDelay);
+    };
+
+    this.relayTimer = setTimeout(tick, 60);
+  }
+
+  private stopRelayCapture() {
+    this.relayActive = false;
+    this.relayInFlight = false;
+    this.relayPrevSample = null;
+    if (this.relayTimer) {
+      clearTimeout(this.relayTimer);
+      this.relayTimer = null;
+    }
+    if (this.relayVideoEl) {
+      try {
+        this.relayVideoEl.pause();
+        this.relayVideoEl.srcObject = null;
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  private captureAndSendRelayFrame(profile: StreamQualityProfile) {
+    const video = this.relayVideoEl;
+    const canvas = this.relayCanvas;
+    const diffCanvas = this.relayDiffCanvas;
+    if (!video || !canvas || !diffCanvas || !this.targetId) return;
+    if (video.readyState < 2 || video.videoWidth === 0 || video.videoHeight === 0) return;
+
+    const now = Date.now();
+    // Respect TCP/WS backpressure and viewer ACK so slow links never lag behind
+    if (this.ws && this.ws.bufferedAmount > 192 * 1024) return;
+    if (this.relayInFlight && now - this.relayLastSentAt < 900) return;
+
+    // Fast 32x18 frame-diff check: if screen hasn't changed, send 0 bytes (like AnyDesk idle suppression)
+    const diffCtx = diffCanvas.getContext('2d', { willReadFrequently: true });
+    let changed = this.relayForceNextFrame || !this.relayPrevSample || now - this.relayLastSentAt > 3500;
+    if (diffCtx) {
+      diffCtx.drawImage(video, 0, 0, 32, 18);
+      const sample = diffCtx.getImageData(0, 0, 32, 18).data;
+      if (!changed && this.relayPrevSample) {
+        let diffSum = 0;
+        for (let i = 0; i < sample.length; i += 4) {
+          diffSum +=
+            Math.abs(sample[i] - this.relayPrevSample[i]) +
+            Math.abs(sample[i + 1] - this.relayPrevSample[i + 1]) +
+            Math.abs(sample[i + 2] - this.relayPrevSample[i + 2]);
+        }
+        const avgDiff = diffSum / (32 * 18 * 3);
+        if (avgDiff > 1.35) {
+          changed = true;
+        }
+      }
+      if (changed) {
+        this.relayPrevSample = new Uint8ClampedArray(sample);
+      }
+    }
+
+    if (!changed) return;
+
+    // Scale smartly to keep text sharp while drastically cutting byte size
+    const srcW = video.videoWidth;
+    const srcH = video.videoHeight;
+    const scale = srcW > profile.relayMaxWidth ? profile.relayMaxWidth / srcW : 1;
+    const outW = Math.max(320, Math.round((srcW * scale) / 2) * 2);
+    const outH = Math.max(180, Math.round((srcH * scale) / 2) * 2);
+
+    if (canvas.width !== outW || canvas.height !== outH) {
+      canvas.width = outW;
+      canvas.height = outH;
+    }
+
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    ctx.drawImage(video, 0, 0, outW, outH);
+
+    const useWebp = this.checkWebpSupport();
+    const mime = useWebp ? 'image/webp' : 'image/jpeg';
+    const dataUrl = canvas.toDataURL(mime, profile.relayQuality);
+    const byteSize = Math.round(dataUrl.length * 0.75);
+
+    this.relaySeq += 1;
+    this.relayInFlight = true;
+    this.relayLastSentAt = now;
+    this.relayForceNextFrame = false;
+
+    this.sendSignal({
+      type: 'screen_frame',
+      targetId: this.targetId,
+      seq: this.relaySeq,
+      ts: now,
+      w: outW,
+      h: outH,
+      format: useWebp ? 'WEBP' : 'JPEG',
+      byteSize,
+      data: dataUrl
+    });
   }
 
   private async createOffer(mode: 'desktop' | 'file' | 'terminal' = 'desktop') {
@@ -674,6 +1258,24 @@ export class WebRtcClient {
   }
 
   public async getRealStats(): Promise<RealSessionStats | null> {
+    if (this.transportMode === 'relay') {
+      const now = Date.now();
+      const cutoff = now - 3000;
+      const recent = this.relayFramesWindow.filter((f) => f.time >= cutoff);
+      const totalBytes = recent.reduce((acc, f) => acc + f.bytes, 0);
+      const spanSec = recent.length > 1 ? Math.max(0.5, (now - recent[0].time) / 1000) : 1;
+      const fps = Math.round(recent.length / spanSec);
+      const bitrateKbps = Math.round((totalBytes * 8) / spanSec / 1000);
+      return {
+        fps,
+        latencyMs: this.relayLastRttMs,
+        bitrateKbps,
+        packetLoss: 0,
+        codec: `${this.relayLastFormat}-LIGHT`,
+        resolution: this.relayLastWidth > 0 && this.relayLastHeight > 0 ? `${this.relayLastWidth}x${this.relayLastHeight}` : '-'
+      };
+    }
+
     if (!this.peerConnection) return null;
     try {
       const report = await this.peerConnection.getStats();
@@ -753,6 +1355,18 @@ export class WebRtcClient {
     this.onRemoteStreamCallback = cb;
   }
 
+  public onRelayFrame(cb: (frame: RelayFrameData) => void) {
+    this.onRelayFrameCallback = cb;
+  }
+
+  public onTransportModeChange(cb: (mode: 'webrtc' | 'relay') => void) {
+    this.onTransportModeCallback = cb;
+  }
+
+  public onQualityChange(cb: (preset: QualityPreset) => void) {
+    this.onQualityChangeCallback = cb;
+  }
+
   public onDataMessage(cb: (data: any) => void) {
     this.onDataMessageCallback = cb;
   }
@@ -778,6 +1392,13 @@ export class WebRtcClient {
   }
 
   public endSession(notifyPeer: boolean = true) {
+    this.stopRelayCapture();
+    this.clearWebRtcFallbackWatchdog();
+    this.manualRelayMode = false;
+    this.hasReceivedWebRtcVideo = false;
+    this.relayFramesWindow = [];
+    this.setTransportMode('webrtc');
+
     if (notifyPeer && this.targetId) {
       this.sendSignal({
         type: 'session_end',

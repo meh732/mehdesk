@@ -974,8 +974,17 @@ app.get("/api/online-devices", (req, res) => {
 // Create HTTP server
 const server = http.createServer(app);
 
-// Setup WebSocket Signaling server
-const wss = new WebSocketServer({ server });
+// Setup WebSocket Signaling server scoped cleanly to /ws (bounded 4MB payload)
+const wss = new WebSocketServer({ noServer: true, maxPayload: 4 * 1024 * 1024 });
+
+server.on("upgrade", (req, socket, head) => {
+  const pathname = (req.url || "").split("?")[0];
+  if (pathname === "/ws" || pathname === "/ws/") {
+    wss.handleUpgrade(req, socket, head, (ws) => {
+      wss.emit("connection", ws, req);
+    });
+  }
+});
 
 wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
   let peerId: string = "";
@@ -1000,7 +1009,7 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
 
           activeClients.set(peerId, {
             id: peerId,
-            rawId: data.id,
+            rawId: data.rawId || data.id,
             ws,
             alias: data.alias || `${peerId}@desk`,
             isHost: !!data.isHost,
@@ -1140,6 +1149,9 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
               permissions: data.permissions,
               mode: data.mode || "desktop",
               hostIsTauri: !!hostClient?.isTauri,
+              hostHasStream: data.hostHasStream !== undefined ? !!data.hostHasStream : !!hostClient?.hasStream,
+              hostCanShareScreen: data.hostCanShareScreen !== false,
+              hostPlatform: data.hostPlatform || (hostClient?.isTauri ? "tauri" : "web"),
               reason: data.reason
             }));
 
@@ -1206,6 +1218,21 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
           break;
         }
 
+        case "screen_frame": {
+          const target = findActiveClient(data.targetId || data.toId);
+          if (target && target.ws.readyState === WebSocket.OPEN) {
+            // Smart backpressure drop: never build up stale frames on slow/congested TCP links
+            if (target.ws.bufferedAmount > 512 * 1024) {
+              break;
+            }
+            target.ws.send(JSON.stringify({
+              ...data,
+              senderId: normalizeDeskId(data.senderId || peerId)
+            }));
+          }
+          break;
+        }
+
         case "signal_offer":
         case "signal_answer":
         case "signal_ice":
@@ -1220,6 +1247,10 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
         case "terminal_output":
         case "whiteboard_draw":
         case "chat_message":
+        case "permissions_update":
+        case "stream_quality":
+        case "relay_mode":
+        case "screen_frame_ack":
         case "session_control": {
           const target = findActiveClient(data.targetId || data.toId);
           if (target && target.ws.readyState === WebSocket.OPEN) {
@@ -1290,7 +1321,10 @@ async function start() {
   if (process.env.NODE_ENV !== "production") {
     const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: { server },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);

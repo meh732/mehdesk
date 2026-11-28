@@ -92,7 +92,7 @@ export const QrPairModal: React.FC<QrPairModalProps> = ({
           )}
           <div className="mt-3 flex items-center gap-2 text-xs text-slate-400">
             <span>{isRtl ? 'شناسه AnyDesk این سیستم:' : 'Your AnyDesk ID:'}</span>
-            <span className="font-mono font-bold text-white bg-slate-800 px-2 py-0.5 rounded border border-slate-700">
+            <span dir="ltr" className="font-mono font-bold text-white bg-slate-800 px-2 py-0.5 rounded border border-slate-700 inline-block">
               {localId}
             </span>
           </div>

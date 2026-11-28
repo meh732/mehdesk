@@ -84,7 +84,7 @@ export const Header: React.FC<HeaderProps> = ({
                     : 'Disconnected'}
                 </span>
                 <span className="text-slate-600 mx-0.5 hidden sm:inline">|</span>
-                <span className="text-slate-300 font-mono font-medium">{localId}</span>
+                <span dir="ltr" className="text-slate-300 font-mono font-medium inline-block">{localId}</span>
               </button>
             </div>
           </div>

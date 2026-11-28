@@ -18,17 +18,24 @@ import {
   Send,
   Download,
   MousePointer,
-  FolderSync
+  FolderSync,
+  Camera,
+  Keyboard,
+  Clipboard,
+  Terminal as TerminalIcon,
+  Volume2
 } from 'lucide-react';
-import { SessionPermissions, ChatMessage } from '../types';
+import { SessionPermissions, ChatMessage, QualityPreset } from '../types';
 import { ScreenShareConsentModal } from './ScreenShareConsentModal';
 import { apiUrl, isTauriRuntime } from '../utils/serverConfig';
+import { formatDeskId } from '../utils/webrtc';
 
 interface HostBroadcasterProps {
   localId: string;
   alias: string;
   isHosting: boolean;
   onStartHosting: (includeAudio?: boolean) => Promise<MediaStream | null> | void;
+  onStartCameraHosting?: (includeAudio?: boolean) => Promise<MediaStream | null> | void;
   onStopHosting: () => void;
   stream: MediaStream | null;
   permissions: SessionPermissions;
@@ -52,6 +59,8 @@ interface HostBroadcasterProps {
   }>;
   onKickGuest?: (guestId: string) => void;
   nativeAgentActive?: boolean;
+  transportMode?: 'webrtc' | 'relay';
+  qualityPreset?: QualityPreset;
   chatMessages?: ChatMessage[];
   onSendChatMessage?: (text: string) => void;
   onOpenFileManager?: () => void;
@@ -62,6 +71,7 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
   alias,
   isHosting,
   onStartHosting,
+  onStartCameraHosting,
   onStopHosting,
   stream,
   permissions,
@@ -75,6 +85,8 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
   connectedGuests,
   onKickGuest,
   nativeAgentActive = false,
+  transportMode = 'webrtc',
+  qualityPreset = 'auto',
   chatMessages = [],
   onSendChatMessage,
   onOpenFileManager
@@ -88,6 +100,12 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
 
   const inTauri = isTauriRuntime();
   const osControlReady = inTauri || nativeAgentActive;
+  const supportsScreenShare = Boolean(
+    typeof navigator !== 'undefined' &&
+      navigator.mediaDevices &&
+      typeof navigator.mediaDevices.getDisplayMedia === 'function'
+  );
+  const formattedLocalId = formatDeskId(localId);
   const cleanId = localId.replace(/\s+/g, '');
 
   useEffect(() => {
@@ -108,12 +126,16 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
   };
 
   const handleCopyId = () => {
-    navigator.clipboard.writeText(localId);
+    navigator.clipboard.writeText(formattedLocalId);
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
 
   const handleTriggerStartHosting = () => {
+    if (!supportsScreenShare && onStartCameraHosting) {
+      onStartCameraHosting(permissions.allowAudio);
+      return;
+    }
     setShowConsentModal(true);
   };
 
@@ -172,20 +194,30 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
 
           <div className="flex flex-wrap items-center gap-3">
             {!isHosting || !stream ? (
-              <button
-                onClick={handleTriggerStartHosting}
-                className="bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2.5 shadow-lg shadow-red-600/40 transition-all"
-              >
-                <Share2 className="w-5 h-5" />
-                <span>{isRtl ? 'شروع اشتراک‌گذاری صفحه' : 'Start Sharing Screen'}</span>
-              </button>
+              supportsScreenShare ? (
+                <button
+                  onClick={handleTriggerStartHosting}
+                  className="bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2.5 shadow-lg shadow-red-600/40 transition-all"
+                >
+                  <Share2 className="w-5 h-5" />
+                  <span>{isRtl ? 'شروع اشتراک‌گذاری صفحه' : 'Start Sharing Screen'}</span>
+                </button>
+              ) : (
+                <button
+                  onClick={() => onStartCameraHosting?.(permissions.allowAudio)}
+                  className="bg-gradient-to-r from-red-600 to-rose-600 hover:from-red-500 hover:to-rose-500 text-white px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2.5 shadow-lg shadow-red-600/40 transition-all"
+                >
+                  <Camera className="w-5 h-5" />
+                  <span>{isRtl ? 'اشتراک دوربین زنده گوشی' : 'Share Live Phone Camera'}</span>
+                </button>
+              )
             ) : (
               <button
                 onClick={onStopHosting}
                 className="bg-slate-800 hover:bg-slate-700 text-rose-400 hover:text-rose-300 border border-rose-500/40 px-6 py-3 rounded-xl font-bold text-sm flex items-center gap-2.5 shadow-lg transition-all"
               >
                 <StopCircle className="w-5 h-5" />
-                <span>{isRtl ? 'توقف اشتراک صفحه' : 'Stop Hosting'}</span>
+                <span>{isRtl ? 'توقف اشتراک تصویر' : 'Stop Hosting'}</span>
               </button>
             )}
 
@@ -200,69 +232,100 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
         </div>
       </div>
 
-      {/* Native OS Mouse & Keyboard Control Status Banner */}
-      <div
-        className={`rounded-2xl p-4 border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 ${
-          osControlReady
-            ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
-            : 'bg-amber-950/30 border-amber-500/40 text-amber-200'
-        }`}
-      >
-        <div className="flex items-start gap-3">
-          <div
-            className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-              osControlReady ? 'bg-emerald-500/20 text-emerald-400' : 'bg-amber-500/20 text-amber-400'
-            }`}
-          >
-            <MousePointer className="w-4 h-4" />
-          </div>
-          <div className="text-xs space-y-1">
-            <div className="font-bold">
-              {inTauri
-                ? isRtl
-                  ? 'کنترل بومی ماوس و کیبورد ویندوز (داخلی اپلیکیشن تائوری) فعال است'
-                  : 'Built-in Native OS Mouse & Keyboard Control Active (Tauri)'
-                : nativeAgentActive
-                ? isRtl
-                  ? 'ایجنت کنترل ماوس و کیبورد ویندوز/لینوکس به این شناسه متصل و فعال است'
-                  : 'External Native OS Input Agent Connected'
-                : isRtl
-                ? 'در حالت مرورگر وب: برای اینکه کاربر مقابل بتواند ماوس و کیبورد سیستم شما را تکان دهد، ایجنت بومی را اجرا کنید (یا از برنامه Tauri .exe استفاده نمایید)'
-                : 'Browser Mode: Run the Native Input Agent (or use Tauri .exe) so the remote peer can move your OS mouse & keyboard'}
+      {/* Native OS Mouse & Keyboard Control OR Mobile Browser Capability Status Banner */}
+      {!supportsScreenShare ? (
+        <div className="rounded-2xl p-4 border bg-sky-950/30 border-sky-500/40 text-sky-100 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-9 h-9 rounded-xl flex items-center justify-center shrink-0 bg-sky-500/20 text-sky-400">
+              <Smartphone className="w-4 h-4" />
             </div>
-            <div className="text-[11px] opacity-80">
-              {osControlReady
-                ? isRtl
-                  ? 'کلیه حرکات ماوس، کلیک‌ها، اسکرول و کلیدهای کیبورد از طرف کامپیوتر مقابل مستقیماً روی سیستم‌عامل شما اعمال می‌شوند.'
-                  : 'All remote mouse moves, clicks, wheel & keystrokes execute directly on your OS.'
-                : isRtl
-                ? 'بدون ایجنت یا نسخه Tauri، مرورگر به دلایل امنیتی فقط نشانگر ریموت را روی پیش‌نمایش نمایش می‌دهد.'
-                : 'Without the desktop app or agent, browser sandbox only displays remote cursor overlay.'}
+            <div className="text-xs space-y-1">
+              <div className="font-bold">
+                {isRtl
+                  ? 'حالت مرورگر موبایل: اشتراک دوربین زنده، انتقال فایل، کلیپ‌بورد و چت فعال است'
+                  : 'Mobile Browser Host Mode: Live Camera, File Transfer, Clipboard & Chat Active'}
+              </div>
+              <div className="text-[11px] text-sky-200/80 leading-relaxed">
+                {isRtl
+                  ? 'مرورگرهای موبایل (Chrome اندروید / Safari آیفون) به دلایل امنیتی سیستم‌عامل اجازه ارسال صفحه دسکتاپ گوشی یا لمس خودکار را نمی‌دهند. برای ارسال تصویر زنده از گوشی می‌توانید دکمه «اشتراک دوربین زنده گوشی» را بزنید؛ همچنین کنترل کامپیوتر از روی گوشی به صورت کامل فعال است.'
+                  : 'Mobile browsers block OS screen capture (getDisplayMedia) and touch injection by design. You can stream your live phone camera, exchange files, chat, and sync clipboard — or control any PC from this phone.'}
+              </div>
             </div>
           </div>
+          {!stream && onStartCameraHosting && (
+            <button
+              onClick={() => onStartCameraHosting(permissions.allowAudio)}
+              className="px-3.5 py-2 rounded-xl bg-sky-600 hover:bg-sky-500 text-white text-xs font-bold flex items-center gap-1.5 shrink-0 shadow"
+            >
+              <Camera className="w-3.5 h-3.5" />
+              <span>{isRtl ? 'شروع دوربین زنده' : 'Start Camera'}</span>
+            </button>
+          )}
         </div>
-
-        {!inTauri && !nativeAgentActive && (
-          <div className="flex items-center gap-2 shrink-0">
-            <a
-              href={apiUrl(`/api/agent/mehdesk-agent.bat?id=${cleanId}`)}
-              download={`mehdesk-input-agent-${cleanId}.bat`}
-              className="px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 shadow"
+      ) : (
+        <div
+          className={`rounded-2xl p-4 border flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 ${
+            osControlReady
+              ? 'bg-emerald-950/30 border-emerald-500/40 text-emerald-200'
+              : 'bg-amber-950/30 border-amber-500/40 text-amber-200'
+          }`}
+        >
+          <div className="flex items-start gap-3">
+            <div
+              className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                osControlReady ? 'bg-emerald-500/20 text-emerald-400' : 'bg-amber-500/20 text-amber-400'
+              }`}
             >
-              <Download className="w-3.5 h-3.5" />
-              <span>{isRtl ? 'ایجنت ویندوز (.bat)' : 'Windows Agent (.bat)'}</span>
-            </a>
-            <a
-              href={apiUrl(`/api/agent/linux.sh?id=${cleanId}`)}
-              download={`mehdesk-agent-${cleanId}.sh`}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5"
-            >
-              <Download className="w-3.5 h-3.5" />
-              <span>{isRtl ? 'لینوکس (.sh)' : 'Linux (.sh)'}</span>
-            </a>
+              <MousePointer className="w-4 h-4" />
+            </div>
+            <div className="text-xs space-y-1">
+              <div className="font-bold">
+                {inTauri
+                  ? isRtl
+                    ? 'کنترل بومی ماوس و کیبورد ویندوز (داخلی اپلیکیشن تائوری) فعال است'
+                    : 'Built-in Native OS Mouse & Keyboard Control Active (Tauri)'
+                  : nativeAgentActive
+                  ? isRtl
+                    ? 'ایجنت کنترل ماوس و کیبورد ویندوز/لینوکس به این شناسه متصل و فعال است'
+                    : 'External Native OS Input Agent Connected'
+                  : isRtl
+                  ? 'در حالت مرورگر وب: برای اینکه کاربر مقابل بتواند ماوس و کیبورد سیستم شما را تکان دهد، ایجنت بومی را اجرا کنید (یا از برنامه Tauri .exe استفاده نمایید)'
+                  : 'Browser Mode: Run the Native Input Agent (or use Tauri .exe) so the remote peer can move your OS mouse & keyboard'}
+              </div>
+              <div className="text-[11px] opacity-80">
+                {osControlReady
+                  ? isRtl
+                    ? 'کلیه حرکات ماوس، کلیک‌ها، اسکرول و کلیدهای کیبورد از طرف کامپیوتر مقابل مستقیماً روی سیستم‌عامل شما اعمال می‌شوند.'
+                    : 'All remote mouse moves, clicks, wheel & keystrokes execute directly on your OS.'
+                  : isRtl
+                  ? 'بدون ایجنت یا نسخه Tauri، مرورگر به دلایل امنیتی فقط نشانگر ریموت را روی پیش‌نمایش نمایش می‌دهد.'
+                  : 'Without the desktop app or agent, browser sandbox only displays remote cursor overlay.'}
+              </div>
+            </div>
           </div>
-        )}
-      </div>
+
+          {!inTauri && !nativeAgentActive && (
+            <div className="flex items-center gap-2 shrink-0">
+              <a
+                href={apiUrl(`/api/agent/mehdesk-agent.bat?id=${cleanId}`)}
+                download={`mehdesk-input-agent-${cleanId}.bat`}
+                className="px-3 py-2 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-1.5 shadow"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isRtl ? 'ایجنت ویندوز (.bat)' : 'Windows Agent (.bat)'}</span>
+              </a>
+              <a
+                href={apiUrl(`/api/agent/linux.sh?id=${cleanId}`)}
+                download={`mehdesk-agent-${cleanId}.sh`}
+                className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-semibold flex items-center gap-1.5"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>{isRtl ? 'لینوکس (.sh)' : 'Linux (.sh)'}</span>
+              </a>
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Incoming Request Bar */}
       {incomingRequest && (
@@ -277,8 +340,12 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
                   {isRtl ? 'درخواست اتصال ریموت ورودی' : 'Incoming Connection Request'}
                 </div>
                 <div className="text-sm font-bold text-white mt-0.5">{incomingRequest.requesterName}</div>
-                <div className="text-xs text-slate-400 font-mono mt-0.5">
-                  ID: {incomingRequest.fromId} | {incomingRequest.requesterDevice}
+                <div className="text-xs text-slate-400 font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
+                  <span>ID:</span>
+                  <span dir="ltr" className="inline-block text-slate-200 font-bold">
+                    {formatDeskId(incomingRequest.fromId)}
+                  </span>
+                  <span>| {incomingRequest.requesterDevice}</span>
                 </div>
               </div>
             </div>
@@ -313,8 +380,18 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
                 <Tv className="w-4 h-4 text-red-400" />
                 <span>{isRtl ? 'پیش‌نمایش تصویر زنده ارسالی' : 'Live Outgoing Stream'}</span>
               </div>
-              <span className="text-[11px] font-mono text-emerald-400 bg-emerald-950/50 px-2 py-0.5 rounded border border-emerald-800/40">
-                {stream ? 'WebRTC Active' : 'Idle'}
+              <span
+                className={`text-[11px] font-mono px-2 py-0.5 rounded border ${
+                  stream && transportMode === 'relay'
+                    ? 'text-amber-300 bg-amber-950/50 border-amber-700/50'
+                    : 'text-emerald-400 bg-emerald-950/50 border-emerald-800/40'
+                }`}
+              >
+                {stream
+                  ? transportMode === 'relay'
+                    ? `Light WebP Relay (${qualityPreset})`
+                    : `WebRTC Active (${qualityPreset})`
+                  : 'Idle'}
               </span>
             </div>
 
@@ -330,21 +407,37 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
               ) : (
                 <div className="text-center p-6 space-y-3">
                   <div className="w-16 h-16 rounded-2xl bg-slate-800/80 text-slate-500 mx-auto flex items-center justify-center border border-slate-700">
-                    <Share2 className="w-8 h-8" />
+                    {supportsScreenShare ? <Share2 className="w-8 h-8" /> : <Camera className="w-8 h-8" />}
                   </div>
                   <div className="text-sm font-semibold text-slate-300">
-                    {isRtl ? 'هنوز اشتراک صفحه آغاز نشده است' : 'Screen broadcast is not started'}
+                    {supportsScreenShare
+                      ? isRtl
+                        ? 'هنوز اشتراک صفحه آغاز نشده است'
+                        : 'Screen broadcast is not started'
+                      : isRtl
+                      ? 'اتصال داده برقرار است (مرورگر موبایل)'
+                      : 'Data channel ready (Mobile Browser)'}
                   </div>
                   <p className="text-xs text-slate-500 max-w-sm">
-                    {isRtl
-                      ? 'روی دکمه "شروع اشتراک‌گذاری صفحه" کلیک کنید تا تمام صفحه یا یک پنجره را به اشتراک بگذارید.'
-                      : 'Click Start Sharing Screen to broadcast your desktop or a window.'}
+                    {supportsScreenShare
+                      ? isRtl
+                        ? 'روی دکمه "شروع اشتراک‌گذاری صفحه" کلیک کنید تا تمام صفحه یا یک پنجره را به اشتراک بگذارید.'
+                        : 'Click Start Sharing Screen to broadcast your desktop or a window.'
+                      : isRtl
+                      ? 'در مرورگر موبایل می‌توانید دوربین زنده گوشی را با سیستم مقابل به اشتراک بگذارید یا از انتقال فایل و چت استفاده کنید.'
+                      : 'On mobile browsers, you can share your live phone camera or use file transfer and chat.'}
                   </p>
                   <button
                     onClick={handleTriggerStartHosting}
                     className="bg-red-600 hover:bg-red-500 text-white text-xs font-semibold px-4 py-2 rounded-xl transition-all shadow-md"
                   >
-                    {isRtl ? 'اشتراک صفحه با WebRTC' : 'Start WebRTC Broadcast'}
+                    {supportsScreenShare
+                      ? isRtl
+                        ? 'اشتراک صفحه با WebRTC'
+                        : 'Start WebRTC Broadcast'
+                      : isRtl
+                      ? 'اشتراک دوربین زنده گوشی'
+                      : 'Start Live Camera Broadcast'}
                   </button>
                 </div>
               )}
@@ -438,8 +531,11 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
                 {isRtl ? 'شناسه اختصاصی ۹ رقمی:' : 'Your 9-Digit ID:'}
               </label>
               <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl p-2.5">
-                <span className="font-mono text-lg font-black text-red-400 flex-1 tracking-wider text-center">
-                  {localId}
+                <span
+                  dir="ltr"
+                  className="font-mono text-lg font-black text-red-400 flex-1 tracking-wider text-center inline-block"
+                >
+                  {formattedLocalId}
                 </span>
                 <button
                   onClick={handleCopyId}
@@ -450,8 +546,80 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
               </div>
             </div>
 
-            <div className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 font-mono text-xs text-slate-200">
+            <div dir="ltr" className="bg-slate-900 border border-slate-800 rounded-xl p-2.5 font-mono text-xs text-slate-200 text-center">
               {alias}
+            </div>
+
+            {/* Live Session Permissions Control */}
+            <div className="pt-2 border-t border-slate-800 space-y-2">
+              <div className="text-[11px] font-bold text-slate-300 flex items-center justify-between">
+                <span>{isRtl ? 'اختیارات زنده کاربر متصل' : 'Live Guest Permissions'}</span>
+                <span className="text-[10px] text-emerald-400">
+                  {isRtl ? 'اعمال آنی' : 'Live Sync'}
+                </span>
+              </div>
+              <div className="grid grid-cols-2 gap-1.5 text-[11px]">
+                <button
+                  type="button"
+                  onClick={() => setPermissions((p) => ({ ...p, allowMouseKeyboard: !p.allowMouseKeyboard }))}
+                  className={`px-2.5 py-2 rounded-xl border flex items-center gap-1.5 font-semibold transition-colors ${
+                    permissions.allowMouseKeyboard
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <Keyboard className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{isRtl ? 'ماوس و کیبورد' : 'Mouse/KB'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPermissions((p) => ({ ...p, allowFileTransfer: !p.allowFileTransfer }))}
+                  className={`px-2.5 py-2 rounded-xl border flex items-center gap-1.5 font-semibold transition-colors ${
+                    permissions.allowFileTransfer
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <FolderSync className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{isRtl ? 'انتقال فایل' : 'Files'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPermissions((p) => ({ ...p, allowClipboard: !p.allowClipboard }))}
+                  className={`px-2.5 py-2 rounded-xl border flex items-center gap-1.5 font-semibold transition-colors ${
+                    permissions.allowClipboard
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <Clipboard className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{isRtl ? 'کلیپ‌بورد' : 'Clipboard'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPermissions((p) => ({ ...p, allowAudio: !p.allowAudio }))}
+                  className={`px-2.5 py-2 rounded-xl border flex items-center gap-1.5 font-semibold transition-colors ${
+                    permissions.allowAudio
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <Volume2 className="w-3.5 h-3.5 shrink-0" />
+                  <span className="truncate">{isRtl ? 'صدا' : 'Audio'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setPermissions((p) => ({ ...p, allowTerminal: !p.allowTerminal }))}
+                  className={`col-span-2 px-2.5 py-2 rounded-xl border flex items-center justify-center gap-1.5 font-semibold transition-colors ${
+                    permissions.allowTerminal
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-300'
+                      : 'bg-slate-900 border-slate-800 text-slate-500'
+                  }`}
+                >
+                  <TerminalIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{isRtl ? 'دسترسی ترمینال ریموت' : 'Remote Terminal Access'}</span>
+                </button>
+              </div>
             </div>
           </div>
 

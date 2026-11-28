@@ -13,6 +13,7 @@ import {
   ChevronUp
 } from 'lucide-react';
 import { SessionPermissions } from '../types';
+import { formatDeskId } from '../utils/webrtc';
 
 export interface IncomingRequestData {
   fromId: string;
@@ -77,6 +78,10 @@ export const IncomingConnectionDialog: React.FC<IncomingConnectionDialogProps> =
     onAccept(permissions);
   };
 
+  const supportsScreenShare =
+    typeof navigator !== 'undefined' &&
+    Boolean(navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function');
+
   const modeLabel =
     request.mode === 'file'
       ? isRtl
@@ -130,7 +135,9 @@ export const IncomingConnectionDialog: React.FC<IncomingConnectionDialogProps> =
           <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">{isRtl ? 'شناسه ریموت درخواست‌کننده:' : 'Requester Remote ID:'}</span>
-              <span className="text-red-400 font-mono font-bold tracking-wider">{request.rawFromId || request.fromId}</span>
+              <span dir="ltr" className="text-red-400 font-mono font-bold tracking-wider inline-block">
+                {formatDeskId(request.rawFromId || request.fromId)}
+              </span>
             </div>
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">{isRtl ? 'نوع دستگاه:' : 'Device Type:'}</span>
@@ -148,6 +155,14 @@ export const IncomingConnectionDialog: React.FC<IncomingConnectionDialogProps> =
               <span className="text-emerald-400 font-mono">TLS / WebRTC Direct P2P</span>
             </div>
           </div>
+
+          {!supportsScreenShare && (!request.mode || request.mode === 'desktop') && (
+            <div className="bg-amber-950/50 border border-amber-500/40 rounded-xl p-3 text-[11px] text-amber-200 leading-relaxed">
+              {isRtl
+                ? 'توجه (مرورگر موبایل): مرورگرهای موبایل اجازه اشتراک کامل صفحه سیستم‌عامل را نمی‌دهند. با تایید اتصال، دسترسی انتقال فایل، چت، کلیپ‌بورد و امکان اشتراک دوربین زنده گوشی برای کامپیوتر مقابل فعال می‌شود.'
+                : 'Note (Mobile Browser): Mobile web browsers restrict OS screen capture. Accepting activates File Transfer, Chat, Clipboard, and optional Live Camera streaming.'}
+            </div>
+          )}
 
           {/* Permissions Controls - Directly Visible */}
           <div className="bg-slate-900/80 border border-slate-800 rounded-2xl p-4 space-y-3">

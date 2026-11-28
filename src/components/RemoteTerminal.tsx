@@ -95,7 +95,7 @@ export const RemoteTerminal: React.FC<RemoteTerminalProps> = ({
               <span>{isRtl ? 'ترمینال واقعی ریموت' : 'Real Remote Shell & PowerShell'}</span>
               <span className="text-slate-500">•</span>
               <span className="text-amber-400 font-mono text-xs truncate">
-                {remoteName} ({remoteId})
+                {remoteName} (<span dir="ltr" className="inline-block">{remoteId}</span>)
               </span>
             </h2>
             <div className="text-[11px] flex items-center gap-1.5 font-mono">

@@ -38,9 +38,19 @@ export interface SessionPermissions {
   allowPrivacyScreen: boolean;
 }
 
-export type QualityPreset = 'best' | 'balanced' | 'speed';
+export type QualityPreset = 'auto' | 'ultra_low' | 'speed' | 'balanced' | 'best';
 export type DisplayMode = 'fit' | 'original' | 'stretch' | 'fullscreen';
 export type TouchInputMode = 'trackpad' | 'direct';
+
+export interface RelayFrameData {
+  dataUrl: string;
+  width: number;
+  height: number;
+  byteSize: number;
+  format: string;
+  seq: number;
+  ts: number;
+}
 
 export interface SessionStats {
   fps: number;

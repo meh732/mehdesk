@@ -1,16 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { Header } from './components/Header';
 import { AnyDeskDashboard } from './components/AnyDeskDashboard';
-import { RemoteViewer } from './components/RemoteViewer';
+import { RemoteViewer, HostCapabilitiesMeta } from './components/RemoteViewer';
 import { FileManager } from './components/FileManager';
 import { RemoteTerminal, TerminalLogEntry } from './components/RemoteTerminal';
 import { HostBroadcaster } from './components/HostBroadcaster';
 import { QrPairModal } from './components/QrPairModal';
 import { SettingsModal } from './components/SettingsModal';
 import { IncomingConnectionDialog, IncomingRequestData } from './components/IncomingConnectionDialog';
-import { Device, SessionPermissions, RemoteFile, FileTransferProgress, ChatMessage } from './types';
+import { Device, SessionPermissions, RemoteFile, FileTransferProgress, ChatMessage, QualityPreset, RelayFrameData } from './types';
 import { INITIAL_COMPANY_DEVICES } from './utils/mockDevices';
-import { WebRtcClient, normalizeDeskId } from './utils/webrtc';
+import { WebRtcClient, normalizeDeskId, formatDeskId } from './utils/webrtc';
 import {
   isTauriRuntime,
   invokeTauri,
@@ -38,22 +38,32 @@ function generateRandomDeskId(): string {
 }
 
 export default function App() {
-  // Persistent Desk ID for Tauri/PWA standalone apps; per-tab sessionStorage in standard browsers for multi-tab testing
+  // Persistent Desk ID for Tauri, PWA standalone, and mobile devices; per-tab sessionStorage on desktop browsers for multi-tab testing
   const [localId] = useState<string>(() => {
-    const isStandalone =
+    const isPersistentDevice =
       typeof window !== 'undefined' &&
-      (isTauriRuntime() || window.matchMedia?.('(display-mode: standalone)').matches);
+      (isTauriRuntime() ||
+        window.matchMedia?.('(display-mode: standalone)').matches ||
+        /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent));
 
-    if (isStandalone) {
+    if (isPersistentDevice) {
       const saved = localStorage.getItem('mehdesk_local_id');
-      if (saved) return saved;
+      if (saved) {
+        const formatted = formatDeskId(saved);
+        if (formatted !== saved) localStorage.setItem('mehdesk_local_id', formatted);
+        return formatted;
+      }
       const newId = generateRandomDeskId();
       localStorage.setItem('mehdesk_local_id', newId);
       return newId;
     }
 
     const sessionSaved = sessionStorage.getItem('mehdesk_local_id');
-    if (sessionSaved) return sessionSaved;
+    if (sessionSaved) {
+      const formatted = formatDeskId(sessionSaved);
+      if (formatted !== sessionSaved) sessionStorage.setItem('mehdesk_local_id', formatted);
+      return formatted;
+    }
     const newId = generateRandomDeskId();
     sessionStorage.setItem('mehdesk_local_id', newId);
     return newId;
@@ -84,6 +94,9 @@ export default function App() {
 
   const [activeDevice, setActiveDevice] = useState<Device | null>(null);
   const [remoteStream, setRemoteStream] = useState<MediaStream | null>(null);
+  const [relayFrame, setRelayFrame] = useState<RelayFrameData | null>(null);
+  const [transportMode, setTransportMode] = useState<'webrtc' | 'relay'>('webrtc');
+  const [qualityPreset, setQualityPreset] = useState<QualityPreset>('auto');
   const [incomingRequest, setIncomingRequest] = useState<IncomingRequestData | null>(null);
   const rtcRef = useRef<WebRtcClient | null>(null);
 
@@ -107,6 +120,7 @@ export default function App() {
     allowPrivacyScreen: true
   });
   const [grantedPermissions, setGrantedPermissions] = useState<SessionPermissions | undefined>(undefined);
+  const [hostMeta, setHostMeta] = useState<HostCapabilitiesMeta | undefined>(undefined);
 
   const [signalingStatus, setSignalingStatus] = useState<
     'connected' | 'connecting' | 'disconnected' | 'server_url_required'
@@ -266,6 +280,54 @@ export default function App() {
     [handleStopHosting]
   );
 
+  const handleStartCameraHosting = useCallback(
+    async (includeAudio: boolean = true): Promise<MediaStream | null> => {
+      try {
+        if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+          showToast(
+            isRtlRef.current
+              ? 'دسترسی به دوربین در این مرورگر پشتیبانی نمی‌شود.'
+              : 'Camera streaming is not supported in this browser.'
+          );
+          return null;
+        }
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { facingMode: 'environment' },
+          audio: includeAudio
+        });
+
+        const videoTrack = stream.getVideoTracks()[0];
+        if (videoTrack) {
+          videoTrack.onended = () => {
+            handleStopHosting();
+          };
+        }
+
+        setHostStream(stream);
+        setIsHosting(true);
+        if (rtcRef.current) {
+          await rtcRef.current.setLocalStream(stream);
+        }
+        setActiveTab('host');
+        showToast(
+          isRtlRef.current
+            ? 'دوربین زنده فعال شد و به سیستم متصل‌شده ارسال گردید.'
+            : 'Live camera stream started and sent to peer.'
+        );
+        return stream;
+      } catch (err) {
+        console.warn('Camera share cancelled or blocked:', err);
+        showToast(
+          isRtlRef.current
+            ? 'دسترسی به دوربین توسط کاربر یا مرورگر رد شد.'
+            : 'Camera access was denied or blocked.'
+        );
+        return null;
+      }
+    },
+    [handleStopHosting, showToast]
+  );
+
   // Add browser files into staging list
   const handleAddLocalFiles = useCallback(
     (fileList: FileList | File[]) => {
@@ -421,6 +483,12 @@ export default function App() {
           if (details.permissions) {
             setGrantedPermissions(details.permissions);
           }
+          setHostMeta({
+            hasStream: !!details.hostHasStream,
+            canShareScreen: details.hostCanShareScreen !== false,
+            platform: details.hostPlatform || 'web',
+            isTauri: !!details.hostIsTauri
+          });
           if (details.mode) {
             activeModeRef.current = details.mode;
           }
@@ -469,12 +537,13 @@ export default function App() {
 
     rtc.onPasswordRequired((info) => {
       const existing = activeDeviceRef.current;
+      const formattedTarget = formatDeskId(info.targetId);
       const dev: Device = existing && normalizeDeskId(existing.id) === normalizeDeskId(info.targetId)
         ? existing
         : {
-            id: info.targetId,
-            name: info.alias || `Remote (${info.targetId})`,
-            alias: info.alias || `${info.targetId}@desk`,
+            id: formattedTarget,
+            name: info.alias || `Remote (${formattedTarget})`,
+            alias: info.alias || `${normalizeDeskId(info.targetId)}@desk`,
             department: 'ریموت',
             location: 'شبکه مرکزی',
             os: 'windows',
@@ -506,10 +575,26 @@ export default function App() {
       setSessionError(null);
     });
 
+    rtc.onRelayFrame((frame) => {
+      setRelayFrame(frame);
+      setSessionStatus('connected');
+      setSessionError(null);
+    });
+
+    rtc.onTransportModeChange((mode) => {
+      setTransportMode(mode);
+    });
+
+    rtc.onQualityChange((preset) => {
+      setQualityPreset(preset);
+    });
+
     rtc.onSessionEnd((info) => {
       const senderNorm = normalizeDeskId(info.senderId);
       setConnectedGuests((prev) => prev.filter((g) => normalizeDeskId(g.id) !== senderNorm));
       setRemoteStream(null);
+      setRelayFrame(null);
+      setTransportMode('webrtc');
       if (activeDeviceRef.current) {
         setSessionStatus('rejected');
         setSessionError(
@@ -541,8 +626,21 @@ export default function App() {
 
       // Unattended password verified server-side: auto-accept when feasible
       if (req.unattendedAuthorized) {
+        const supportsScreenShare = Boolean(
+          navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === 'function'
+        );
+        const hostPlatform = isTauriRuntime()
+          ? 'tauri'
+          : supportsScreenShare
+          ? 'desktop-web'
+          : 'mobile-web';
+
         if (mode === 'file' || mode === 'terminal') {
-          rtc.respondToRequest(req.fromId, true, permissionsRef.current, mode);
+          rtc.respondToRequest(req.fromId, true, permissionsRef.current, mode, undefined, {
+            hostHasStream: !!hostStreamRef.current,
+            hostCanShareScreen: supportsScreenShare,
+            hostPlatform
+          });
           setConnectedGuests((prev) => {
             const exists = prev.some((g) => normalizeDeskId(g.id) === normalizeDeskId(req.fromId));
             return exists
@@ -555,7 +653,11 @@ export default function App() {
 
         if (hostStreamRef.current) {
           await rtc.setLocalStream(hostStreamRef.current);
-          rtc.respondToRequest(req.fromId, true, permissionsRef.current, 'desktop');
+          rtc.respondToRequest(req.fromId, true, permissionsRef.current, 'desktop', undefined, {
+            hostHasStream: true,
+            hostCanShareScreen: supportsScreenShare,
+            hostPlatform
+          });
           setConnectedGuests((prev) => {
             const exists = prev.some((g) => normalizeDeskId(g.id) === normalizeDeskId(req.fromId));
             return exists
@@ -566,19 +668,25 @@ export default function App() {
           return;
         }
 
-        // Try acquiring screen stream (succeeds if permitted without gesture, otherwise show modal)
-        const stream = await handleStartHosting(permissionsRef.current.allowAudio);
-        if (stream) {
-          await rtc.setLocalStream(stream);
-          rtc.respondToRequest(req.fromId, true, permissionsRef.current, 'desktop');
-          setConnectedGuests((prev) => {
-            const exists = prev.some((g) => normalizeDeskId(g.id) === normalizeDeskId(req.fromId));
-            return exists
-              ? prev
-              : [...prev, { id: req.fromId, name: req.requesterName, device: req.requesterDevice, connectedAt: nowTime }];
-          });
-          setIncomingRequest(null);
-          return;
+        if (supportsScreenShare) {
+          // Try acquiring screen stream (succeeds if permitted without gesture, otherwise show modal)
+          const stream = await handleStartHosting(permissionsRef.current.allowAudio);
+          if (stream) {
+            await rtc.setLocalStream(stream);
+            rtc.respondToRequest(req.fromId, true, permissionsRef.current, 'desktop', undefined, {
+              hostHasStream: true,
+              hostCanShareScreen: true,
+              hostPlatform
+            });
+            setConnectedGuests((prev) => {
+              const exists = prev.some((g) => normalizeDeskId(g.id) === normalizeDeskId(req.fromId));
+              return exists
+                ? prev
+                : [...prev, { id: req.fromId, name: req.requesterName, device: req.requesterDevice, connectedAt: nowTime }];
+            });
+            setIncomingRequest(null);
+            return;
+          }
         }
       }
 
@@ -637,6 +745,18 @@ export default function App() {
                 time: msg.time || nowTime
               }
             ]);
+          }
+          break;
+        }
+
+        case 'permissions_update': {
+          if (msg.permissions && typeof msg.permissions === 'object') {
+            setGrantedPermissions(msg.permissions);
+            showToast(
+              isRtlRef.current
+                ? 'سطح مجوزهای نشست توسط میزبان به‌روزرسانی شد.'
+                : 'Host updated session permissions.'
+            );
           }
           break;
         }
@@ -998,6 +1118,20 @@ export default function App() {
     }
   }, [permissions.allowAudio, hostStream]);
 
+  // Broadcast live permission updates to all connected guests
+  useEffect(() => {
+    if (!rtcRef.current || connectedGuests.length === 0) return;
+    connectedGuests.forEach((guest) => {
+      rtcRef.current?.sendPeerMessage(
+        {
+          type: 'permissions_update',
+          permissions
+        },
+        guest.id
+      );
+    });
+  }, [permissions, connectedGuests]);
+
   const connectTarget = useCallback((device: Device, mode: ConnectionMode = 'desktop') => {
     const cleanId = normalizeDeskId(device.id);
     const cleanLocalId = normalizeDeskId(localId);
@@ -1037,6 +1171,10 @@ export default function App() {
     setRemoteFiles([]);
     setRemotePath('');
     setRemoteStream(null);
+    setRelayFrame(null);
+    setTransportMode('webrtc');
+    setHostMeta(undefined);
+    setGrantedPermissions(undefined);
     setChatMessages([]);
     setSessionStatus('connecting');
     setSessionError(null);
@@ -1059,13 +1197,14 @@ export default function App() {
     const connectTargetParam = params.get('connect');
     if (connectTargetParam) {
       urlConnectHandledRef.current = true;
+      const formattedParam = formatDeskId(connectTargetParam);
       const match = devices.find(
         (d) => normalizeDeskId(d.id) === normalizeDeskId(connectTargetParam)
       );
       const dynamicDev: Device = match || {
-        id: connectTargetParam,
-        name: `دستگاه ریموت (${connectTargetParam})`,
-        alias: `${connectTargetParam}@desk`,
+        id: formattedParam,
+        name: `دستگاه ریموت (${formattedParam})`,
+        alias: `${normalizeDeskId(connectTargetParam)}@desk`,
         department: 'اتصال مستقیم',
         location: 'موبایل / کامپیوتر سازمانی',
         os: 'windows',
@@ -1091,26 +1230,56 @@ export default function App() {
     if (!incomingRequest || !rtcRef.current) return;
     const req = incomingRequest;
     const perms = customPermissions || permissions;
+    // Persist user's chosen permissions immediately so both Host and Viewer stay in sync
+    setPermissions(perms);
+    permissionsRef.current = perms;
+
     const mode = req.mode || 'desktop';
     const nowTime = new Date().toLocaleTimeString('fa-IR', { hour: '2-digit', minute: '2-digit' });
+    const supportsScreenShare = Boolean(
+      typeof navigator !== 'undefined' &&
+        navigator.mediaDevices &&
+        typeof navigator.mediaDevices.getDisplayMedia === 'function'
+    );
+    const hostPlatform = isTauriRuntime()
+      ? 'tauri'
+      : supportsScreenShare
+      ? 'desktop-web'
+      : 'mobile-web';
 
+    let stream = hostStreamRef.current;
     if (mode === 'desktop') {
-      let stream = hostStreamRef.current;
-      if (!stream) {
-        stream = await handleStartHosting(perms.allowAudio);
-      }
-      if (stream) {
-        await rtcRef.current.setLocalStream(stream);
+      if (supportsScreenShare) {
+        if (!stream) {
+          stream = await handleStartHosting(perms.allowAudio);
+        }
+        if (stream) {
+          await rtcRef.current.setLocalStream(stream);
+        } else {
+          setActiveTab('host');
+          showToast(
+            isRtl
+              ? 'انتخاب صفحه لغو شد — اتصال با مجوزهای تاییدشده برقرار گردید. از تب میزبان می‌توانید اشتراک تصویر را شروع کنید.'
+              : 'Screen share cancelled — connection accepted with permissions. Start sharing anytime from Host tab.'
+          );
+        }
       } else {
+        // Mobile browsers do not support getDisplayMedia; accept cleanly and switch to Host tab
+        setActiveTab('host');
         showToast(
           isRtl
-            ? 'انتخاب صفحه لغو شد — اتصال بدون تصویر (فایل/ترمینال) برقرار شد. از تب میزبان می‌توانید اشتراک تصویر را شروع کنید.'
-            : 'Screen share cancelled — data channel accepted. You can start screen share from Host tab.'
+            ? 'اتصال و مجوزها تایید شد. مرورگر موبایل اجازه اشتراک صفحه کل گوشی را نمی‌دهد؛ انتقال فایل، چت، کلیپ‌بورد و اشتراک دوربین زنده فعال است.'
+            : 'Accepted with permissions. Mobile browsers block OS screen capture; File Transfer, Chat, Clipboard & Live Camera are ready.'
         );
       }
     }
 
-    rtcRef.current.respondToRequest(req.fromId, true, perms, mode);
+    rtcRef.current.respondToRequest(req.fromId, true, perms, mode, undefined, {
+      hostHasStream: !!stream,
+      hostCanShareScreen: supportsScreenShare,
+      hostPlatform
+    });
+
     setConnectedGuests((prev) => {
       const exists = prev.some((g) => normalizeDeskId(g.id) === normalizeDeskId(req.fromId));
       return exists
@@ -1163,13 +1332,14 @@ export default function App() {
 
   const handleConnectToId = (targetId: string, mode: ConnectionMode = 'desktop') => {
     const cleanId = normalizeDeskId(targetId);
+    const formattedId = formatDeskId(targetId);
     const match = devices.find(
       (d) => normalizeDeskId(d.id) === cleanId || d.alias.toLowerCase() === targetId.toLowerCase()
     );
     const target: Device = match || {
-      id: targetId,
-      name: `کامپیوتر سازمانی (${targetId})`,
-      alias: `${targetId}@desk`,
+      id: formattedId,
+      name: `کامپیوتر سازمانی (${formattedId})`,
+      alias: `${cleanId}@desk`,
       department: 'اتصال ریموت',
       location: 'شبکه مرکزی',
       os: 'windows',
@@ -1223,8 +1393,11 @@ export default function App() {
       rtcRef.current.endSession(true);
     }
     setRemoteStream(null);
+    setRelayFrame(null);
+    setTransportMode('webrtc');
     setActiveDevice(null);
     setGrantedPermissions(undefined);
+    setHostMeta(undefined);
     setSessionStatus('idle');
     setSessionError(null);
     setActiveTab('dashboard');
@@ -1296,6 +1469,7 @@ export default function App() {
             alias={alias}
             isHosting={isHosting}
             onStartHosting={(audio) => handleStartHosting(audio)}
+            onStartCameraHosting={(audio) => handleStartCameraHosting(audio)}
             onStopHosting={handleStopHosting}
             stream={hostStream}
             permissions={permissions}
@@ -1309,9 +1483,40 @@ export default function App() {
             connectedGuests={connectedGuests}
             onKickGuest={handleKickGuest}
             nativeAgentActive={nativeAgentActive}
+            transportMode={transportMode}
+            qualityPreset={qualityPreset}
             chatMessages={chatMessages}
             onSendChatMessage={handleSendChatMessage}
-            onOpenFileManager={() => setActiveTab('file-manager')}
+            onOpenFileManager={() => {
+              if (!activeDevice && connectedGuests.length > 0) {
+                const guest = connectedGuests[0];
+                const formattedGuestId = formatDeskId(guest.id);
+                setActiveDevice({
+                  id: formattedGuestId,
+                  name: guest.name || `Guest (${formattedGuestId})`,
+                  alias: `${normalizeDeskId(guest.id)}@desk`,
+                  department: 'کاربر متصل',
+                  location: guest.device || 'Remote',
+                  os: 'windows',
+                  status: 'online',
+                  ip: '-',
+                  lastSeen: 'آنلاین',
+                  unattendedAccess: false,
+                  specs: {
+                    cpu: '-',
+                    ram: '-',
+                    storage: '-',
+                    resolution: '-',
+                    monitorsCount: 1,
+                    osVersion: '-'
+                  }
+                });
+                setSessionStatus('connected');
+                setRemoteLoading(true);
+                rtcRef.current?.sendPeerMessage({ type: 'file_list_request', path: '' }, guest.id);
+              }
+              setActiveTab('file-manager');
+            }}
           />
         )}
 
@@ -1377,6 +1582,19 @@ export default function App() {
               onOpenTerminal={() => connectTarget(activeDevice, 'terminal')}
               isRtl={isRtl}
               realStream={remoteStream}
+              relayFrame={relayFrame}
+              transportMode={transportMode}
+              qualityPreset={qualityPreset}
+              onChangeQuality={(preset, keepAutoMode) => {
+                if (!keepAutoMode) {
+                  setQualityPreset(preset);
+                }
+                rtcRef.current?.requestStreamQuality(preset);
+              }}
+              onToggleRelayMode={(enabled) => {
+                setTransportMode(enabled ? 'relay' : 'webrtc');
+                rtcRef.current?.requestRelayMode(enabled, qualityPreset);
+              }}
               onSendInput={(eventData) => {
                 rtcRef.current?.sendInputEvent(eventData);
               }}
@@ -1385,6 +1603,7 @@ export default function App() {
               }}
               onGetStats={() => rtcRef.current?.getRealStats() || Promise.resolve(null)}
               grantedPermissions={grantedPermissions}
+              hostMeta={hostMeta}
               chatMessages={chatMessages}
               onSendChatMessage={handleSendChatMessage}
               onDropFiles={async (files) => {

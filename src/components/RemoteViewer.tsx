@@ -27,7 +27,9 @@ import {
   ChevronDown,
   MessageSquare,
   Send,
-  Clipboard
+  Clipboard,
+  Zap,
+  Gauge
 } from 'lucide-react';
 import {
   Device,
@@ -36,9 +38,17 @@ import {
   SessionPermissions,
   WhiteboardStroke,
   SessionStats,
-  ChatMessage
+  ChatMessage,
+  RelayFrameData
 } from '../types';
-import { RealSessionStats } from '../utils/webrtc';
+import { RealSessionStats, formatDeskId } from '../utils/webrtc';
+
+export interface HostCapabilitiesMeta {
+  hasStream: boolean;
+  canShareScreen: boolean;
+  platform: string;
+  isTauri?: boolean;
+}
 
 interface RemoteViewerProps {
   device: Device;
@@ -47,10 +57,16 @@ interface RemoteViewerProps {
   onOpenTerminal: () => void;
   isRtl: boolean;
   realStream?: MediaStream | null;
+  relayFrame?: RelayFrameData | null;
+  transportMode?: 'webrtc' | 'relay';
+  qualityPreset?: QualityPreset;
+  onChangeQuality?: (preset: QualityPreset, keepAutoMode?: boolean) => void;
+  onToggleRelayMode?: (enabled: boolean) => void;
   onSendInput?: (eventData: any) => void;
   onSendPeerMessage?: (payload: Record<string, any>) => void;
   onGetStats?: () => Promise<RealSessionStats | null>;
   grantedPermissions?: SessionPermissions;
+  hostMeta?: HostCapabilitiesMeta;
   chatMessages?: ChatMessage[];
   onSendChatMessage?: (text: string) => void;
   onDropFiles?: (files: FileList | File[]) => void;
@@ -66,10 +82,16 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   onOpenTerminal,
   isRtl,
   realStream,
+  relayFrame,
+  transportMode = 'webrtc',
+  qualityPreset = 'auto',
+  onChangeQuality,
+  onToggleRelayMode,
   onSendInput,
   onSendPeerMessage,
   onGetStats,
   grantedPermissions,
+  hostMeta,
   chatMessages = [],
   onSendChatMessage,
   onDropFiles,
@@ -78,14 +100,25 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   sessionError
 }) => {
   const canControl = grantedPermissions ? grantedPermissions.allowMouseKeyboard : true;
+  const showRelayImage = Boolean(relayFrame && (transportMode === 'relay' || !realStream));
+  const showVideoStream = Boolean(realStream && !showRelayImage);
+  const hasVisualFeed = showVideoStream || showRelayImage;
 
   // Session settings
-  const [quality, setQuality] = useState<QualityPreset>('best');
+  const [quality, setQuality] = useState<QualityPreset>(qualityPreset);
   const [displayMode, setDisplayMode] = useState<DisplayMode>('fit');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [audioEnabled, setAudioEnabled] = useState(true);
   const [autoplayMutedNotice, setAutoplayMutedNotice] = useState(false);
   const [privacyScreen, setPrivacyScreen] = useState(false);
+
+  useEffect(() => {
+    setQuality(qualityPreset);
+  }, [qualityPreset]);
+
+  const prevPacketLossRef = useRef(0);
+  const zeroFpsStreakRef = useRef(0);
+  const autoEffectivePresetRef = useRef<QualityPreset>('balanced');
 
   // Real MediaRecorder state
   const [isRecording, setIsRecording] = useState(false);
@@ -162,7 +195,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
     setTimeout(() => setToastNotice((curr) => (curr === msg ? null : curr)), 3000);
   }, []);
 
-  // Recalculate rendered video box within stage
+  // Recalculate rendered video/image box within stage (exact alignment for WebRTC & WebP Relay)
   const updateVideoRect = useCallback(() => {
     const stage = stageRef.current;
     const video = videoRef.current;
@@ -170,14 +203,14 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
     const sRect = stage.getBoundingClientRect();
     if (sRect.width === 0 || sRect.height === 0) return;
 
-    if (!video || !realStream || displayMode === 'stretch') {
+    if (!hasVisualFeed || displayMode === 'stretch') {
       setVideoRect({ left: 0, top: 0, width: sRect.width, height: sRect.height });
       return;
     }
 
-    const vW = video.videoWidth || 1920;
-    const vH = video.videoHeight || 1080;
-    const vAspect = vW / vH;
+    const vW = showRelayImage && relayFrame ? relayFrame.width || 1280 : video?.videoWidth || 1920;
+    const vH = showRelayImage && relayFrame ? relayFrame.height || 720 : video?.videoHeight || 1080;
+    const vAspect = vW / Math.max(1, vH);
     const sAspect = sRect.width / sRect.height;
 
     let renderW = sRect.width;
@@ -194,7 +227,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
     }
 
     setVideoRect({ left, top, width: renderW, height: renderH });
-  }, [realStream, displayMode]);
+  }, [hasVisualFeed, showRelayImage, relayFrame, displayMode]);
 
   useEffect(() => {
     updateVideoRect();
@@ -212,7 +245,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   // Attach real WebRTC stream & handle audio mute/autoplay
   useEffect(() => {
     const video = videoRef.current;
-    if (!video || !realStream) return;
+    if (!video || !realStream || showRelayImage) return;
     video.srcObject = realStream;
     video.muted = !audioEnabled;
     video.play().catch(() => {
@@ -221,7 +254,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
       setAutoplayMutedNotice(true);
       video.play().catch(() => {});
     });
-  }, [realStream]);
+  }, [realStream, showRelayImage]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -244,17 +277,56 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
     }
   }, [incomingClipboard, isRtl, showToast]);
 
-  // Real WebRTC stats polling
+  // Real WebRTC + Relay stats polling & Auto-Adaptive Quality for poor networks
   useEffect(() => {
-    if (!realStream || !onGetStats) return;
+    if (!hasVisualFeed || !onGetStats) return;
     const timer = setInterval(async () => {
       const s = await onGetStats();
-      if (s) {
-        setStats(s);
+      if (!s) return;
+      setStats(s);
+
+      // Automatic AnyDesk-style quality adaptation when preset is 'auto'
+      if (quality === 'auto' && transportMode === 'webrtc' && realStream) {
+        const lossDelta = Math.max(0, s.packetLoss - prevPacketLossRef.current);
+        prevPacketLossRef.current = s.packetLoss;
+
+        if (s.fps === 0) {
+          zeroFpsStreakRef.current += 1;
+          if (zeroFpsStreakRef.current >= 4) {
+            zeroFpsStreakRef.current = 0;
+            onToggleRelayMode?.(true);
+            showToast(
+              isRtl
+                ? 'پخش مستقیم P2P متوقف شد — حالت رله فوق‌سبک WebP به صورت خودکار فعال شد'
+                : 'P2P video stalled — switched automatically to Ultra-Light WebP Relay'
+            );
+          }
+        } else {
+          zeroFpsStreakRef.current = 0;
+          const poorNetwork = s.latencyMs > 360 || lossDelta > 10 || s.fps < 8;
+          if (poorNetwork && autoEffectivePresetRef.current !== 'ultra_low') {
+            autoEffectivePresetRef.current = 'ultra_low';
+            onChangeQuality?.('ultra_low', true);
+            showToast(
+              isRtl
+                ? 'نت ضعیف تشخیص داده شد — حالت فوق‌سبک و خوانا (220Kb/s) فعال شد'
+                : 'Weak network detected — switched to Ultra-Light crisp text mode'
+            );
+          } else if (
+            autoEffectivePresetRef.current === 'ultra_low' &&
+            s.latencyMs > 0 &&
+            s.latencyMs < 150 &&
+            lossDelta === 0 &&
+            s.fps >= 9
+          ) {
+            autoEffectivePresetRef.current = 'balanced';
+            onChangeQuality?.('balanced', true);
+          }
+        }
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [realStream, onGetStats]);
+  }, [hasVisualFeed, onGetStats, quality, transportMode, realStream, onChangeQuality, onToggleRelayMode, isRtl, showToast]);
 
   // Fullscreen listener
   useEffect(() => {
@@ -512,7 +584,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
 
   const handleTouchpadMove = (e: React.TouchEvent<HTMLDivElement>) => {
     e.preventDefault();
-    if (!canControl || !realStream) return;
+    if (!canControl || !hasVisualFeed) return;
     const t = e.touches[0];
     const dx = t.clientX - touchpadLastRef.current.x;
     const dy = t.clientY - touchpadLastRef.current.y;
@@ -546,7 +618,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleTouchpadEnd = () => {
-    if (!canControl || !realStream) return;
+    if (!canControl || !hasVisualFeed) return;
     const elapsed = Date.now() - touchpadLastRef.current.startTime;
     if (!touchpadLastRef.current.moved && elapsed < 250) {
       showClickFeedback(normCursor.x, normCursor.y, 'left');
@@ -556,7 +628,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
 
   // Direct Screen Touch Gestures (Single Tap = Left Click, Long Press / Two Fingers = Right Click)
   const handleScreenTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const touch = e.touches[0];
     const coords = getVideoCoordinates(touch.clientX, touch.clientY);
     if (!coords) return;
@@ -590,7 +662,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleScreenTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const touch = e.touches[0];
     const deltaX = Math.abs(touch.clientX - touchStartPosRef.current.x);
     const deltaY = Math.abs(touch.clientY - touchStartPosRef.current.y);
@@ -612,7 +684,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleScreenTouchEnd = () => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const hadTimer = !!touchTimerRef.current;
     if (touchTimerRef.current) {
       clearTimeout(touchTimerRef.current);
@@ -628,7 +700,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
 
   // Global physical keyboard forwarding when remote session is active
   useEffect(() => {
-    if (!realStream || !canControl) return;
+    if (!hasVisualFeed || !canControl) return;
 
     const handleGlobalKeyDown = (e: KeyboardEvent) => {
       if (whiteboardActive) return;
@@ -681,11 +753,11 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
       window.removeEventListener('keydown', handleGlobalKeyDown);
       window.removeEventListener('keyup', handleGlobalKeyUp);
     };
-  }, [realStream, canControl, whiteboardActive, onSendInput]);
+  }, [hasVisualFeed, canControl, whiteboardActive, onSendInput]);
 
   // Desktop Mouse Handlers (NO duplicate click emission, throttled move)
   const handleDesktopMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const coords = getVideoCoordinates(e.clientX, e.clientY);
     if (!coords) return;
     setNormCursor({ x: coords.normX, y: coords.normY });
@@ -698,7 +770,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleDesktopMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const coords = getVideoCoordinates(e.clientX, e.clientY);
     if (!coords) return;
     const btn = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
@@ -707,7 +779,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleDesktopMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const coords = getVideoCoordinates(e.clientX, e.clientY);
     if (!coords) return;
     const btn = e.button === 2 ? 'right' : e.button === 1 ? 'middle' : 'left';
@@ -715,7 +787,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleDesktopDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const coords = getVideoCoordinates(e.clientX, e.clientY);
     if (!coords) return;
     const btn = e.button === 2 ? 'right' : 'left';
@@ -723,7 +795,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   };
 
   const handleDesktopWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (whiteboardActive || !realStream || !canControl) return;
+    if (whiteboardActive || !hasVisualFeed || !canControl) return;
     const coords = getVideoCoordinates(e.clientX, e.clientY);
     onSendInput?.({
       type: 'wheel',
@@ -744,26 +816,128 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
         {/* Left: Device identity & live WebRTC stats */}
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
-            <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${realStream ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}></div>
-            <span className="font-mono font-bold text-white tracking-wider truncate">{device.id}</span>
-            <span className="hidden sm:inline text-slate-400 text-[11px] truncate max-w-[140px]">({device.alias})</span>
+            <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${realStream || sessionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}></div>
+            <span dir="ltr" className="font-mono font-bold text-white tracking-wider truncate inline-block">
+              {formatDeskId(device.id)}
+            </span>
+            <span dir="ltr" className="hidden sm:inline-block text-slate-400 text-[11px] truncate max-w-[140px]">
+              ({device.alias})
+            </span>
           </div>
 
           <div className="h-4 w-px bg-slate-700 hidden lg:block"></div>
 
           <div className="hidden lg:flex items-center gap-3 text-[11px] font-mono text-slate-400">
-            <span className="flex items-center gap-1 text-emerald-400">
+            <span className={`flex items-center gap-1 ${transportMode === 'relay' ? 'text-amber-400' : 'text-emerald-400'}`}>
               <Wifi className="w-3 h-3" />
               <span>{stats.latencyMs > 0 ? `${stats.latencyMs}ms` : '--'}</span>
             </span>
             <span>{stats.fps > 0 ? `${stats.fps} FPS` : '-- FPS'}</span>
-            <span>{stats.bitrateKbps > 0 ? `${(stats.bitrateKbps / 1000).toFixed(1)} Mb/s` : '-- Mb/s'}</span>
-            <span className="text-slate-500">{stats.resolution !== '-' ? stats.resolution : stats.codec}</span>
+            <span>
+              {stats.bitrateKbps > 0
+                ? stats.bitrateKbps >= 1000
+                  ? `${(stats.bitrateKbps / 1000).toFixed(1)} Mb/s`
+                  : `${stats.bitrateKbps} Kb/s`
+                : '-- Kb/s'}
+            </span>
+            <span className={transportMode === 'relay' ? 'text-amber-300 font-bold' : 'text-slate-500'}>
+              {stats.codec} {stats.resolution !== '-' ? `• ${stats.resolution}` : ''}
+            </span>
           </div>
         </div>
 
         {/* Center: Utility Controls */}
         <div className="flex items-center gap-1 flex-wrap justify-center">
+          {/* Adaptive Quality Preset Selector */}
+          <div className="flex items-center bg-slate-800 border border-slate-700 rounded-lg px-1.5 py-0.5 text-[11px] text-slate-200">
+            <Gauge className="w-3.5 h-3.5 text-sky-400 shrink-0 ml-1" />
+            <select
+              value={quality}
+              onChange={(e) => {
+                const next = e.target.value as QualityPreset;
+                setQuality(next);
+                onChangeQuality?.(next);
+                showToast(
+                  next === 'ultra_low'
+                    ? isRtl
+                      ? 'حالت فوق‌سبک (نت ضعیف، متن خوانا ~220Kb/s) اعمال شد'
+                      : 'Ultra-Low bandwidth crisp text mode active'
+                    : next === 'speed'
+                    ? isRtl
+                      ? 'حالت سرعت بالا (نت متوسط ~480Kb/s) اعمال شد'
+                      : 'Fast low-bandwidth mode active'
+                    : next === 'auto'
+                    ? isRtl
+                      ? 'تنظیم هوشمند کیفیت بر اساس سرعت اینترنت فعال شد'
+                      : 'Auto adaptive quality enabled'
+                    : isRtl
+                    ? 'کیفیت استریم به‌روزرسانی شد'
+                    : 'Stream quality updated'
+                );
+              }}
+              className="bg-transparent text-slate-200 text-[11px] font-semibold focus:outline-none cursor-pointer"
+              title={isRtl ? 'کیفیت تصویر و مصرف اینترنت' : 'Stream Quality & Bandwidth'}
+            >
+              <option value="auto" className="bg-slate-900">
+                {isRtl ? 'هوشمند (Auto)' : 'Auto'}
+              </option>
+              <option value="ultra_low" className="bg-slate-900">
+                {isRtl ? 'فوق‌سبک (نت ضعیف)' : 'Ultra-Low Net'}
+              </option>
+              <option value="speed" className="bg-slate-900">
+                {isRtl ? 'سرعت بالا' : 'Fast / Light'}
+              </option>
+              <option value="balanced" className="bg-slate-900">
+                {isRtl ? 'متعادل' : 'Balanced'}
+              </option>
+              <option value="best" className="bg-slate-900">
+                {isRtl ? 'کیفیت بالا' : 'High Quality'}
+              </option>
+            </select>
+          </div>
+
+          {/* 1-Click Ultra-Light WebP Relay Toggle (For Poor/Restricted Networks) */}
+          <button
+            onClick={() => {
+              const nextRelay = transportMode !== 'relay';
+              onToggleRelayMode?.(nextRelay);
+              if (nextRelay && quality === 'best') {
+                setQuality('ultra_low');
+                onChangeQuality?.('ultra_low');
+              }
+              showToast(
+                nextRelay
+                  ? isRtl
+                    ? 'حالت نت ضعیف فعال شد: ارسال فریم‌های فشرده و سبک WebP روی تونل امن'
+                    : 'Low-Network Ultra-Light WebP Frame Relay enabled'
+                  : isRtl
+                  ? 'بازگشت به استریم مستقیم WebRTC P2P'
+                  : 'Switched back to direct WebRTC P2P stream'
+              );
+            }}
+            className={`px-2 py-1 rounded-lg border flex items-center gap-1 transition-colors text-[11px] font-bold ${
+              transportMode === 'relay'
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
+            }`}
+            title={
+              isRtl
+                ? 'حالت مخصوص نت‌های ضعیف و فیلترشده (تبدیل صفحه به فریم‌های سبک WebP با متن خوانا)'
+                : 'Low-Network Mode (Lightweight compressed WebP frames over TCP/WSS)'
+            }
+          >
+            <Zap className={`w-3.5 h-3.5 ${transportMode === 'relay' ? 'text-amber-400' : 'text-slate-400'}`} />
+            <span className="hidden md:inline">
+              {transportMode === 'relay'
+                ? isRtl
+                  ? 'فوق‌سبک WebP'
+                  : 'Light WebP'
+                : isRtl
+                ? 'نت ضعیف'
+                : 'Low-Net'}
+            </span>
+          </button>
+
           <button
             onClick={() => setDisplayMode((m) => (m === 'fit' ? 'stretch' : 'fit'))}
             className="hidden sm:flex items-center gap-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 px-2 py-1 rounded-lg text-[11px]"
@@ -945,13 +1119,53 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
         </div>
       </div>
 
-      {/* TOAST NOTICE / AUDIO AUTOPLAY UNLOCK / PERMISSION BANNER */}
-      {(toastNotice || autoplayMutedNotice || !canControl) && (
-        <div className="bg-[#181b26] border-b border-slate-800 px-3 py-1.5 flex items-center justify-center gap-3 text-xs z-20">
-          {!canControl && (
-            <span className="text-amber-400 font-semibold">
-              {isRtl ? 'حالت فقط-مشاهده: میزبان اجازه کنترل ماوس و کیبورد نداده است' : 'View-only mode: host disabled input control'}
-            </span>
+      {/* TOAST NOTICE / AUDIO AUTOPLAY UNLOCK / GRANTED PERMISSIONS BANNER */}
+      {(toastNotice || autoplayMutedNotice || (sessionStatus === 'connected' && grantedPermissions)) && (
+        <div className="bg-[#181b26] border-b border-slate-800 px-3 py-1.5 flex flex-wrap items-center justify-center gap-2.5 text-xs z-20">
+          {sessionStatus === 'connected' && grantedPermissions && (
+            <div className="flex flex-wrap items-center justify-center gap-1.5 text-[11px]">
+              <span className="text-slate-400 font-semibold">
+                {isRtl ? 'مجوزهای دریافتی:' : 'Granted:'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded border ${
+                  grantedPermissions.allowMouseKeyboard
+                    ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-300'
+                    : 'bg-amber-950/50 border-amber-700/50 text-amber-300'
+                }`}
+              >
+                {grantedPermissions.allowMouseKeyboard
+                  ? isRtl ? 'کنترل ماوس/کیبورد ✓' : 'Input ✓'
+                  : isRtl ? 'فقط مشاهده' : 'View-Only'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded border ${
+                  grantedPermissions.allowFileTransfer
+                    ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-500'
+                }`}
+              >
+                {isRtl ? 'انتقال فایل' : 'Files'} {grantedPermissions.allowFileTransfer ? '✓' : '✕'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded border ${
+                  grantedPermissions.allowClipboard
+                    ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-500'
+                }`}
+              >
+                {isRtl ? 'کلیپ‌بورد' : 'Clipboard'} {grantedPermissions.allowClipboard ? '✓' : '✕'}
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded border ${
+                  grantedPermissions.allowAudio
+                    ? 'bg-emerald-950/50 border-emerald-700/50 text-emerald-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-500'
+                }`}
+              >
+                {isRtl ? 'صدا' : 'Audio'} {grantedPermissions.allowAudio ? '✓' : '✕'}
+              </span>
+            </div>
           )}
           {autoplayMutedNotice && (
             <button
@@ -1127,7 +1341,17 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
           onWheel={handleDesktopWheel}
           onContextMenu={(e) => e.preventDefault()}
         >
-          {realStream ? (
+          {showRelayImage && relayFrame ? (
+            <img
+              src={relayFrame.dataUrl}
+              alt="Remote Desktop Light Stream"
+              draggable={false}
+              onLoad={updateVideoRect}
+              className={`w-full h-full max-h-full cursor-crosshair select-none pointer-events-none ${
+                displayMode === 'stretch' ? 'object-fill' : 'object-contain'
+              }`}
+            />
+          ) : showVideoStream ? (
             <video
               ref={videoRef}
               autoPlay
@@ -1139,16 +1363,22 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
               }`}
             />
           ) : (
-            <div className="w-full h-full max-w-4xl max-h-[600px] flex flex-col items-center justify-center p-8 text-center select-none">
-              <div className="relative mb-6">
+            <div className="w-full h-full max-w-4xl max-h-[640px] flex flex-col items-center justify-center p-6 sm:p-8 text-center select-none overflow-y-auto">
+              <div className="relative mb-5">
                 <div
                   className={`w-20 h-20 rounded-2xl border flex items-center justify-center shadow-2xl ${
                     sessionStatus === 'rejected' || sessionStatus === 'error'
                       ? 'bg-rose-500/20 border-rose-500/40 text-rose-500'
+                      : sessionStatus === 'connected'
+                      ? 'bg-emerald-500/15 border-emerald-500/40 text-emerald-400'
                       : 'bg-gradient-to-br from-red-500/20 to-rose-600/10 border-red-500/30 text-red-500'
                   }`}
                 >
-                  <Monitor className={`w-10 h-10 ${sessionStatus === 'rejected' || sessionStatus === 'error' ? '' : 'animate-pulse'}`} />
+                  {sessionStatus === 'connected' && hostMeta && !hostMeta.canShareScreen ? (
+                    <Smartphone className="w-10 h-10" />
+                  ) : (
+                    <Monitor className={`w-10 h-10 ${sessionStatus === 'rejected' || sessionStatus === 'error' || sessionStatus === 'connected' ? '' : 'animate-pulse'}`} />
+                  )}
                 </div>
               </div>
 
@@ -1161,16 +1391,32 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
                   ? isRtl
                     ? 'خطا در برقراری اتصال'
                     : 'Connection Error'
+                  : sessionStatus === 'connected' && hostMeta && !hostMeta.canShareScreen
+                  ? isRtl
+                    ? 'اتصال با مرورگر موبایل برقرار شد (کانال داده و مجوزها فعال)'
+                    : 'Connected to Mobile Browser Host (Data & Permissions Active)'
+                  : sessionStatus === 'connected'
+                  ? isRtl
+                    ? 'اتصال برقرار شد — در انتظار تصویر صفحه میزبان'
+                    : 'Connected — Waiting for Host Display Stream'
                   : isRtl
                   ? `در حال برقراری ارتباط با ${device.name}...`
                   : `Connecting to ${device.name}...`}
               </h3>
 
-              <p className="text-xs text-slate-400 max-w-md mb-6 leading-relaxed whitespace-pre-line">
+              <p className="text-xs text-slate-400 max-w-lg mb-5 leading-relaxed whitespace-pre-line">
                 {sessionStatus === 'rejected'
                   ? sessionError || (isRtl ? 'درخواست اتصال توسط سیستم میزبان رد شد.' : 'The host rejected the request.')
                   : sessionStatus === 'error'
                   ? sessionError || (isRtl ? 'سیستم مقصد آنلاین نیست.' : 'Remote target is offline.')
+                  : sessionStatus === 'connected' && hostMeta && !hostMeta.canShareScreen
+                  ? isRtl
+                    ? 'کاربر گوشی درخواست شما را تایید کرد و مجوزها دریافت شد.\nمرورگرهای موبایل (اندروید کروم / سافاری) به دلیل محدودیت امنیتی سیستم‌عامل اجازه اشتراک‌گذاری صفحه کل گوشی (getDisplayMedia) و کنترل لمسی را نمی‌دهند؛ اما انتقال فایل، چت زنده و کلیپ‌بورد همین الان فعال است و اگر روی گوشی دکمه «اشتراک دوربین زنده» زده شود تصویر زنده اینجا ظاهر می‌شود.'
+                    : 'The mobile host accepted your connection and permissions.\nMobile browsers restrict OS screen capture (getDisplayMedia), but File Transfer, Live Chat, and Clipboard are active now. If the phone taps "Share Live Camera", live video will appear here automatically.'
+                  : sessionStatus === 'connected'
+                  ? isRtl
+                    ? 'میزبان اتصال را تایید کرد. به محض اینکه میزبان پنجره یا مانیتور خود را انتخاب کند، تصویر زنده اینجا نمایش داده می‌شود. همچنین می‌توانید همین الان از انتقال فایل، چت و ترمینال استفاده کنید.'
+                    : 'Host approved the connection. Live video will appear as soon as the host selects a screen. File Transfer, Chat, and Terminal are ready now.'
                   : isRtl
                   ? 'درخواست اتصال به سیستم مقصد ارسال شد. پس از تایید میزبان و شروع اشتراک مانیتور، تصویر زنده و کنترل کامل اینجا نمایش داده می‌شود.'
                   : 'Waiting for host approval and display stream...'}
@@ -1178,12 +1424,14 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
 
               <div className="flex flex-wrap items-center justify-center gap-3 text-xs font-mono text-slate-300">
                 <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center gap-2">
-                  <span className="text-slate-400">{isRtl ? 'شناسه مقصد:' : 'Target:'}</span>
-                  <span className="text-red-400 font-bold">{device.id}</span>
+                  <span className="text-slate-400 font-sans">{isRtl ? 'شناسه مقصد:' : 'Target:'}</span>
+                  <span dir="ltr" className="text-red-400 font-bold inline-block">
+                    {formatDeskId(device.id)}
+                  </span>
                 </div>
                 <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center gap-2">
-                  <span className="text-slate-400">{isRtl ? 'وضعیت:' : 'State:'}</span>
-                  <span className={`font-bold ${sessionStatus === 'error' || sessionStatus === 'rejected' ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  <span className="text-slate-400 font-sans">{isRtl ? 'وضعیت:' : 'State:'}</span>
+                  <span className={`font-bold font-sans ${sessionStatus === 'error' || sessionStatus === 'rejected' ? 'text-rose-400' : 'text-emerald-400'}`}>
                     {sessionStatus === 'error'
                       ? isRtl
                         ? 'ناموفق'
@@ -1192,6 +1440,10 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
                       ? isRtl
                         ? 'رد شده'
                         : 'Rejected'
+                      : sessionStatus === 'connected' && hostMeta && !hostMeta.canShareScreen
+                      ? isRtl
+                        ? 'متصل به موبایل (فایل / چت / دوربین)'
+                        : 'Connected to Mobile (Files / Chat / Camera)'
                       : sessionStatus === 'connected'
                       ? isRtl
                         ? 'متصل (در انتظار تصویر میزبان)'
@@ -1203,7 +1455,55 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
                 </div>
               </div>
 
-              <div className="mt-8">
+              {sessionStatus === 'connected' && (
+                <div className="mt-6 flex flex-wrap items-center justify-center gap-2.5">
+                  {(!hostMeta || hostMeta.canShareScreen) && (
+                    <button
+                      onClick={() => {
+                        setQuality('ultra_low');
+                        onChangeQuality?.('ultra_low');
+                        onToggleRelayMode?.(true);
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-amber-600/25 transition-colors"
+                    >
+                      <Zap className="w-4 h-4" />
+                      <span>{isRtl ? 'فعال‌سازی فوری حالت فوق‌سبک (نت ضعیف)' : 'Enable Ultra-Light WebP Mode'}</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={onOpenFileTransfer}
+                    className="px-4 py-2.5 rounded-xl bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-blue-600/25 transition-colors"
+                  >
+                    <FolderSync className="w-4 h-4" />
+                    <span>{isRtl ? 'انتقال فایل' : 'File Transfer'}</span>
+                  </button>
+                  <button
+                    onClick={() => setChatOpen(true)}
+                    className="px-4 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-indigo-600/25 transition-colors"
+                  >
+                    <MessageSquare className="w-4 h-4" />
+                    <span>{isRtl ? 'چت زنده' : 'Live Chat'}</span>
+                  </button>
+                  <button
+                    onClick={() => setClipboardOpen(true)}
+                    className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-2 transition-colors"
+                  >
+                    <Clipboard className="w-4 h-4 text-sky-400" />
+                    <span>{isRtl ? 'کلیپ‌بورد' : 'Clipboard'}</span>
+                  </button>
+                  {(!hostMeta || hostMeta.canShareScreen) && (
+                    <button
+                      onClick={onOpenTerminal}
+                      className="px-4 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-2 transition-colors"
+                    >
+                      <Terminal className="w-4 h-4 text-emerald-400" />
+                      <span>{isRtl ? 'ترمینال ریموت' : 'Remote Terminal'}</span>
+                    </button>
+                  )}
+                </div>
+              )}
+
+              <div className="mt-6">
                 <button
                   onClick={onDisconnect}
                   className="px-5 py-2.5 rounded-xl bg-slate-800 hover:bg-rose-900/50 text-slate-300 hover:text-rose-200 border border-slate-700 hover:border-rose-500/50 text-xs font-bold transition-colors"
@@ -1214,8 +1514,8 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
             </div>
           )}
 
-          {/* WHITEBOARD OVERLAY ALIGNED TO VIDEO RECT */}
-          {realStream && (
+          {/* WHITEBOARD OVERLAY ALIGNED TO VIDEO/IMAGE RECT */}
+          {hasVisualFeed && (
             <canvas
               ref={canvasRef}
               width={1920}
@@ -1234,7 +1534,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
           )}
 
           {/* TOUCH RIPPLE FEEDBACK */}
-          {realStream && touchFeedback && (
+          {hasVisualFeed && touchFeedback && (
             <div
               className={`absolute pointer-events-none rounded-full animate-ping z-40 ${
                 touchFeedback.type === 'right' ? 'w-10 h-10 bg-amber-500/60 border-2 border-amber-300' : 'w-7 h-7 bg-sky-500/60 border border-white'
@@ -1247,7 +1547,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
           )}
 
           {/* REMOTE POINTER INDICATOR (Mobile Trackpad / Touch Sync) */}
-          {realStream && mobileTouchpadVisible && (
+          {hasVisualFeed && mobileTouchpadVisible && (
             <div
               className="absolute pointer-events-none z-30"
               style={{
@@ -1345,7 +1645,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
           <div className="grid grid-cols-2 gap-2">
             <button
               onClick={() => {
-                if (!canControl || !realStream) return;
+                if (!canControl || !hasVisualFeed) return;
                 showClickFeedback(normCursor.x, normCursor.y, 'left');
                 onSendInput?.({ type: 'click', button: 'left', x: normCursor.x, y: normCursor.y });
               }}
@@ -1355,7 +1655,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
             </button>
             <button
               onClick={() => {
-                if (!canControl || !realStream) return;
+                if (!canControl || !hasVisualFeed) return;
                 showClickFeedback(normCursor.x, normCursor.y, 'right');
                 onSendInput?.({ type: 'click', button: 'right', x: normCursor.x, y: normCursor.y });
               }}

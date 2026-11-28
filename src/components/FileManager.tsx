@@ -185,7 +185,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             <h2 className="text-sm font-bold text-white flex items-center gap-2 truncate">
               <span>{isRtl ? 'انتقال واقعی فایل meh desk' : 'meh desk Real File Transfer'}</span>
               <span className="text-slate-500">•</span>
-              <span className="text-red-400 font-mono text-xs">{remoteId}</span>
+              <span dir="ltr" className="text-red-400 font-mono text-xs inline-block">{remoteId}</span>
             </h2>
             <div className="text-[11px] flex items-center gap-2 truncate">
               <span

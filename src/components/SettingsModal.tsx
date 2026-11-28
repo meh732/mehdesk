@@ -195,7 +195,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="bg-slate-900/80 p-4 rounded-xl border border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-200">{isRtl ? 'شناسه و نام مستعار سیستم' : 'Client ID & Custom Alias'}</span>
-                  <span className="font-mono bg-slate-800 px-2.5 py-1 rounded text-red-400 font-bold border border-slate-700">{localId}</span>
+                  <span dir="ltr" className="font-mono bg-slate-800 px-2.5 py-1 rounded text-red-400 font-bold border border-slate-700 inline-block">{localId}</span>
                 </div>
                 <div>
                   <label className="block text-slate-400 mb-1">{isRtl ? 'نام مستعار درون سازمانی (Alias):' : 'Custom Alias:'}</label>
