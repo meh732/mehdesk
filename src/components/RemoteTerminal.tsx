@@ -5,7 +5,6 @@ import {
   Trash2,
   Copy,
   Check,
-  Sparkles,
   Zap,
   X,
   AlertCircle
@@ -29,7 +28,6 @@ interface RemoteTerminalProps {
   onExecuteCommand: (command: string) => void;
   isExecuting?: boolean;
   onClose?: () => void;
-  onOpenAiHelp?: () => void;
 }
 
 export const RemoteTerminal: React.FC<RemoteTerminalProps> = ({
@@ -42,8 +40,7 @@ export const RemoteTerminal: React.FC<RemoteTerminalProps> = ({
   onClearHistory,
   onExecuteCommand,
   isExecuting = false,
-  onClose,
-  onOpenAiHelp
+  onClose
 }) => {
   const [inputCommand, setInputCommand] = useState('');
   const [copied, setCopied] = useState(false);
@@ -119,16 +116,6 @@ export const RemoteTerminal: React.FC<RemoteTerminalProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0">
-          {onOpenAiHelp && (
-            <button
-              onClick={onOpenAiHelp}
-              className="px-3 py-1.5 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 text-purple-300 border border-purple-500/40 text-xs font-medium flex items-center gap-1.5 transition-colors"
-            >
-              <Sparkles className="w-3.5 h-3.5 text-purple-400" />
-              <span className="hidden sm:inline">{isRtl ? 'اسکریپت با هوش مصنوعی' : 'AI Script'}</span>
-            </button>
-          )}
-
           <button
             onClick={handleCopyLogs}
             className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 transition-colors"

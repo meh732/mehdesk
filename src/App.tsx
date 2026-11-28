@@ -7,9 +7,6 @@ import { RemoteTerminal, TerminalLogEntry } from './components/RemoteTerminal';
 import { HostBroadcaster } from './components/HostBroadcaster';
 import { QrPairModal } from './components/QrPairModal';
 import { SettingsModal } from './components/SettingsModal';
-import { AdminSettingsModal } from './components/AdminSettingsModal';
-import { AiAssistantDrawer } from './components/AiAssistantDrawer';
-import { DeploymentManagerModal } from './components/DeploymentManagerModal';
 import { IncomingConnectionDialog, IncomingRequestData } from './components/IncomingConnectionDialog';
 import { Device, SessionPermissions, RemoteFile, FileTransferProgress, ChatMessage } from './types';
 import { INITIAL_COMPANY_DEVICES } from './utils/mockDevices';
@@ -139,9 +136,6 @@ export default function App() {
   // Modals
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [settingsModalOpen, setSettingsModalOpen] = useState(false);
-  const [adminModalOpen, setAdminModalOpen] = useState(false);
-  const [aiDrawerOpen, setAiDrawerOpen] = useState(false);
-  const [deployModalOpen, setDeployModalOpen] = useState(false);
 
   // Unattended Password Prompt Modal
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -1262,11 +1256,7 @@ export default function App() {
       <Header
         activeTab={activeTab}
         setActiveTab={setActiveTab}
-        openQrModal={() => setQrModalOpen(true)}
         openSettingsModal={() => setSettingsModalOpen(true)}
-        openAdminModal={() => setAdminModalOpen(true)}
-        openAiAssistant={() => setAiDrawerOpen(true)}
-        openDeployModal={() => setDeployModalOpen(true)}
         isHosting={isHosting}
         localId={localId}
         isRtl={isRtl}
@@ -1294,7 +1284,6 @@ export default function App() {
             isHosting={isHosting}
             openQrModal={() => setQrModalOpen(true)}
             openSettingsModal={() => setSettingsModalOpen(true)}
-            openDeployModal={() => setDeployModalOpen(true)}
             isRtl={isRtl}
             onAddDevice={handleAddDevice}
             signalingStatus={signalingStatus}
@@ -1370,7 +1359,6 @@ export default function App() {
                 onExecuteCommand={handleExecuteTerminalCommand}
                 isExecuting={terminalExecuting}
                 onClose={() => setActiveTab(remoteStream ? 'session' : 'dashboard')}
-                onOpenAiHelp={() => setAiDrawerOpen(true)}
               />
             ) : (
               renderSelectDevicePrompt(
@@ -1387,7 +1375,6 @@ export default function App() {
               onDisconnect={handleDisconnectSession}
               onOpenFileTransfer={() => connectTarget(activeDevice, 'file')}
               onOpenTerminal={() => connectTarget(activeDevice, 'terminal')}
-              onOpenAiHelp={() => setAiDrawerOpen(true)}
               isRtl={isRtl}
               realStream={remoteStream}
               onSendInput={(eventData) => {
@@ -1532,40 +1519,6 @@ export default function App() {
             rtcRef.current?.sendRegistration();
           }
         }}
-      />
-
-      {/* ADMIN BOTS & SERVER SETTINGS MODAL */}
-      <AdminSettingsModal
-        isOpen={adminModalOpen}
-        onClose={() => setAdminModalOpen(false)}
-        isRtl={isRtl}
-      />
-
-      {/* AI REMOTE IT ASSISTANT DRAWER */}
-      <AiAssistantDrawer
-        isOpen={aiDrawerOpen}
-        onClose={() => setAiDrawerOpen(false)}
-        isRtl={isRtl}
-        onExecuteCommand={(cmd) => {
-          setAiDrawerOpen(false);
-          if (activeDevice) {
-            setActiveTab('terminal');
-            handleExecuteTerminalCommand(cmd);
-          } else {
-            showToast(
-              isRtl
-                ? 'ابتدا به یک سیستم ریموت متصل شوید تا دستور در ترمینال اجرا شود.'
-                : 'Connect to a remote host first to run commands.'
-            );
-          }
-        }}
-      />
-
-      {/* LINUX & WINDOWS DEPLOYMENT SUITE & TAURI PORTABLE MODAL */}
-      <DeploymentManagerModal
-        isOpen={deployModalOpen}
-        onClose={() => setDeployModalOpen(false)}
-        isRtl={isRtl}
       />
 
       {/* INCOMING REMOTE CONNECTION REQUEST MODAL */}

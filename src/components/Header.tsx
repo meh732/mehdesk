@@ -1,29 +1,16 @@
 import React from 'react';
-import { 
-  Tv, 
-  Smartphone, 
-  ShieldCheck, 
-  Sparkles, 
-  Settings, 
-  Share2, 
-  Globe, 
-  Wifi, 
-  Layers,
-  Server,
-  ShieldAlert,
-  Bot
+import {
+  Tv,
+  Settings,
+  Share2,
+  Globe
 } from 'lucide-react';
 import { MehLogo } from './MehLogo';
-import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   activeTab: 'dashboard' | 'devices' | 'host' | 'terminal' | 'file-manager' | 'session';
   setActiveTab: (tab: any) => void;
-  openQrModal: () => void;
   openSettingsModal: () => void;
-  openAdminModal: () => void;
-  openAiAssistant: () => void;
-  openDeployModal: () => void;
   isHosting: boolean;
   localId: string;
   isRtl: boolean;
@@ -34,21 +21,19 @@ interface HeaderProps {
 export const Header: React.FC<HeaderProps> = ({
   activeTab,
   setActiveTab,
-  openQrModal,
   openSettingsModal,
-  openAdminModal,
-  openAiAssistant,
-  openDeployModal,
   isHosting,
   localId,
   isRtl,
   setIsRtl,
   signalingStatus = 'connecting'
 }) => {
+  const isHomeTab = activeTab === 'dashboard' || activeTab === 'devices';
+
   return (
     <header className="bg-[#161922] border-b border-slate-800/80 px-3 sm:px-4 py-2.5 flex flex-col gap-2 select-none sticky top-0 z-40 shadow-lg shadow-black/20">
-      <div className="flex items-center justify-between gap-2">
-        {/* Brand & ID Info */}
+      <div className="flex items-center justify-between gap-3">
+        {/* Brand & Signaling Status */}
         <div className="flex items-center gap-3 min-w-0">
           <div
             onClick={() => setActiveTab('dashboard')}
@@ -59,8 +44,9 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
             <div>
               <div className="flex items-center gap-1.5">
-                <span className="font-extrabold text-lg tracking-tight text-white font-['Plus_Jakarta_Sans']">meh desk</span>
-                <span className="bg-red-500/20 text-red-400 text-[10px] font-bold px-1.5 py-0.5 rounded border border-red-500/30">v9.0</span>
+                <span className="font-extrabold text-lg tracking-tight text-white font-['Plus_Jakarta_Sans']">
+                  meh desk
+                </span>
               </div>
               <button
                 type="button"
@@ -72,7 +58,7 @@ export const Header: React.FC<HeaderProps> = ({
                 title={isRtl ? 'تنظیمات اتصال به سرور مرکزی' : 'Server Connection Settings'}
               >
                 <span
-                  className={`w-2 h-2 rounded-full ${
+                  className={`w-2 h-2 rounded-full shrink-0 ${
                     signalingStatus === 'connected'
                       ? 'bg-emerald-500 animate-pulse ring-2 ring-emerald-500/30'
                       : signalingStatus === 'connecting'
@@ -83,18 +69,18 @@ export const Header: React.FC<HeaderProps> = ({
                 <span className="hidden sm:inline">
                   {signalingStatus === 'connected'
                     ? isRtl
-                      ? 'متصل به سرور مرکزی'
-                      : 'Online & Synced'
+                      ? 'متصل به سرور'
+                      : 'Connected'
                     : signalingStatus === 'connecting'
                     ? isRtl
-                      ? 'در حال اتصال به سرور...'
+                      ? 'در حال اتصال...'
                       : 'Connecting...'
                     : signalingStatus === 'server_url_required'
                     ? isRtl
-                      ? 'آدرس سرور را تنظیم کنید'
+                      ? 'تنظیم آدرس سرور'
                       : 'Set Server URL'
                     : isRtl
-                    ? 'سرور قطع است (تلاش مجدد...)'
+                    ? 'قطع از سرور'
                     : 'Disconnected'}
                 </span>
                 <span className="text-slate-600 mx-0.5 hidden sm:inline">|</span>
@@ -103,35 +89,23 @@ export const Header: React.FC<HeaderProps> = ({
             </div>
           </div>
 
-          {/* Desktop Navigation tabs */}
+          {/* Clean Desktop Navigation */}
           <nav className="hidden md:flex items-center gap-1 bg-slate-900/80 p-1 rounded-xl border border-slate-800 text-xs font-medium mr-2">
             <button
               onClick={() => setActiveTab('dashboard')}
-              className={`px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
-                activeTab === 'dashboard'
+              className={`px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
+                isHomeTab
                   ? 'bg-red-600 text-white shadow-sm'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
               }`}
             >
               <Tv className="w-3.5 h-3.5" />
-              <span>{isRtl ? 'داشبورد اصلی' : 'Dashboard'}</span>
-            </button>
-
-            <button
-              onClick={() => setActiveTab('devices')}
-              className={`px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
-                activeTab === 'devices'
-                  ? 'bg-red-600 text-white shadow-sm'
-                  : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
-              }`}
-            >
-              <Layers className="w-3.5 h-3.5" />
-              <span>{isRtl ? 'دفترچه سیستم‌ها' : 'Address Book'}</span>
+              <span>{isRtl ? 'اتصال ریموت' : 'Remote Connect'}</span>
             </button>
 
             <button
               onClick={() => setActiveTab('host')}
-              className={`px-3 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
+              className={`px-3.5 py-1.5 rounded-lg transition-all flex items-center gap-1.5 ${
                 activeTab === 'host'
                   ? 'bg-red-600 text-white shadow-sm'
                   : 'text-slate-400 hover:text-slate-200 hover:bg-slate-800/60'
@@ -139,53 +113,17 @@ export const Header: React.FC<HeaderProps> = ({
             >
               <Share2 className="w-3.5 h-3.5" />
               <span className="relative">
-                {isRtl ? 'میزبانی صفحه این سیستم' : 'Host My Screen'}
-                {isHosting && <span className="absolute -top-1 -right-2 w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>}
+                {isRtl ? 'اشتراک صفحه این سیستم' : 'Share This Screen'}
+                {isHosting && (
+                  <span className="absolute -top-1 -right-2 w-2 h-2 rounded-full bg-emerald-400 animate-ping"></span>
+                )}
               </span>
             </button>
           </nav>
         </div>
 
-        {/* Action Utilities & Mobile QR */}
+        {/* Minimal Essential Controls: Language & Settings */}
         <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
-          <PWAInstallButton isRtl={isRtl} />
-
-          <button
-            onClick={openDeployModal}
-            className="hidden xl:flex items-center gap-1.5 bg-slate-800/80 hover:bg-slate-700 border border-slate-700 text-slate-300 px-3 py-1.5 rounded-lg text-xs font-medium transition-all"
-            title={isRtl ? 'استقرار و دانلود کلاینت ویندوز / لینوکس' : 'Deployment & Downloads'}
-          >
-            <Server className="w-3.5 h-3.5 text-cyan-400" />
-            <span>{isRtl ? 'نصاب و اگزه' : 'Deploy'}</span>
-          </button>
-
-          <button
-            onClick={openAdminModal}
-            className="flex items-center gap-1.5 bg-gradient-to-r from-red-950/60 to-slate-900 hover:bg-red-900/50 border border-red-500/40 text-red-300 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-semibold transition-all shadow-sm group"
-            title={isRtl ? 'پنل اختصاصی ادمین' : 'Admin Console'}
-          >
-            <ShieldAlert className="w-3.5 h-3.5 text-red-400 group-hover:scale-110 transition-transform" />
-            <span className="hidden sm:inline">{isRtl ? 'پنل ادمین' : 'Admin'}</span>
-          </button>
-
-          <button
-            onClick={openQrModal}
-            className="flex items-center gap-1.5 bg-gradient-to-r from-amber-600/20 to-orange-600/20 hover:from-amber-600/30 hover:to-orange-600/30 border border-amber-500/40 text-amber-300 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition-all shadow-sm group"
-            title={isRtl ? 'اتصال سریع با گوشی موبایل' : 'Connect with Mobile Phone'}
-          >
-            <Smartphone className="w-4 h-4 text-amber-400 group-hover:scale-110 transition-transform" />
-            <span className="hidden sm:inline">{isRtl ? 'ریموت با موبایل' : 'Mobile Connect'}</span>
-          </button>
-
-          <button
-            onClick={openAiAssistant}
-            className="flex items-center gap-1.5 bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/40 text-purple-300 px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-medium transition-all shadow-sm"
-            title={isRtl ? 'پشتیبان هوشمند IT' : 'AI IT Copilot'}
-          >
-            <Sparkles className="w-3.5 h-3.5 text-purple-400 animate-pulse" />
-            <span className="hidden xl:inline">{isRtl ? 'دستیار AI' : 'AI Copilot'}</span>
-          </button>
-
           <button
             onClick={() => {
               const nextRtl = !isRtl;
@@ -193,7 +131,7 @@ export const Header: React.FC<HeaderProps> = ({
               document.documentElement.setAttribute('dir', nextRtl ? 'rtl' : 'ltr');
               document.documentElement.setAttribute('lang', nextRtl ? 'fa' : 'en');
             }}
-            className="p-2 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 text-xs font-medium border border-slate-700/60 transition-colors flex items-center gap-1"
+            className="px-2.5 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 text-xs font-medium border border-slate-700/60 transition-colors flex items-center gap-1"
             title={isRtl ? 'تغییر زبان به English' : 'Change Language to Persian'}
           >
             <Globe className="w-3.5 h-3.5 text-slate-400" />
@@ -202,46 +140,37 @@ export const Header: React.FC<HeaderProps> = ({
 
           <button
             onClick={openSettingsModal}
-            className="p-2 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 border border-slate-700/60 transition-colors"
+            className="px-2.5 py-2 rounded-lg bg-slate-800/80 hover:bg-slate-700/80 text-slate-300 text-xs font-medium border border-slate-700/60 transition-colors flex items-center gap-1.5"
             title={isRtl ? 'تنظیمات و آدرس سرور' : 'Settings & Server URL'}
           >
             <Settings className="w-4 h-4" />
+            <span className="hidden sm:inline">{isRtl ? 'تنظیمات' : 'Settings'}</span>
           </button>
         </div>
       </div>
 
-      {/* Mobile Navigation Bar (Equal first-class priority for Mobile Web & Android) */}
-      <nav className="grid grid-cols-3 md:hidden gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 text-[11px] font-medium">
+      {/* Clean Mobile Navigation Bar */}
+      <nav className="grid grid-cols-2 md:hidden gap-1 bg-slate-900/90 p-1 rounded-xl border border-slate-800 text-xs font-medium">
         <button
           onClick={() => setActiveTab('dashboard')}
-          className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1 ${
-            activeTab === 'dashboard' ? 'bg-red-600 text-white shadow-sm' : 'text-slate-400'
+          className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1.5 ${
+            isHomeTab ? 'bg-red-600 text-white shadow-sm' : 'text-slate-400'
           }`}
         >
           <Tv className="w-3.5 h-3.5" />
-          <span>{isRtl ? 'داشبورد' : 'Home'}</span>
-        </button>
-        <button
-          onClick={() => setActiveTab('devices')}
-          className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1 ${
-            activeTab === 'devices' ? 'bg-red-600 text-white shadow-sm' : 'text-slate-400'
-          }`}
-        >
-          <Layers className="w-3.5 h-3.5" />
-          <span>{isRtl ? 'سیستم‌ها' : 'Desks'}</span>
+          <span>{isRtl ? 'اتصال ریموت' : 'Connect'}</span>
         </button>
         <button
           onClick={() => setActiveTab('host')}
-          className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1 relative ${
+          className={`py-1.5 rounded-lg transition-all flex items-center justify-center gap-1.5 relative ${
             activeTab === 'host' ? 'bg-red-600 text-white shadow-sm' : 'text-slate-400'
           }`}
         >
           <Share2 className="w-3.5 h-3.5" />
-          <span>{isRtl ? 'میزبانی' : 'Host'}</span>
+          <span>{isRtl ? 'اشتراک صفحه' : 'Share Screen'}</span>
           {isHosting && <span className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />}
         </button>
       </nav>
     </header>
   );
 };
-

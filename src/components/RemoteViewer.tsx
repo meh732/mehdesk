@@ -17,7 +17,6 @@ import {
   Eye,
   PhoneOff,
   PenTool,
-  Sparkles,
   Lock,
   Power,
   Check,
@@ -46,7 +45,6 @@ interface RemoteViewerProps {
   onDisconnect: () => void;
   onOpenFileTransfer: () => void;
   onOpenTerminal: () => void;
-  onOpenAiHelp: () => void;
   isRtl: boolean;
   realStream?: MediaStream | null;
   onSendInput?: (eventData: any) => void;
@@ -66,7 +64,6 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   onDisconnect,
   onOpenFileTransfer,
   onOpenTerminal,
-  onOpenAiHelp,
   isRtl,
   realStream,
   onSendInput,
@@ -935,14 +932,6 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
             title={isRtl ? 'ترمینال ریموت' : 'Remote Terminal'}
           >
             <Terminal className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={onOpenAiHelp}
-            className="hidden sm:flex p-1.5 rounded-lg bg-purple-600/20 hover:bg-purple-600/30 border border-purple-500/40 text-purple-300 transition-colors"
-            title={isRtl ? 'پشتیبان هوشمند IT' : 'AI Copilot'}
-          >
-            <Sparkles className="w-4 h-4 text-purple-400" />
           </button>
 
           <button

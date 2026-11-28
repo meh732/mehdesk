@@ -47,7 +47,6 @@ interface AnyDeskDashboardProps {
   isHosting: boolean;
   openQrModal: () => void;
   openSettingsModal: () => void;
-  openDeployModal?: () => void;
   isRtl: boolean;
   onAddDevice: (newDevice: Device) => void;
   signalingStatus?: 'connected' | 'connecting' | 'disconnected' | 'server_url_required';
@@ -65,7 +64,6 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
   isHosting,
   openQrModal,
   openSettingsModal,
-  openDeployModal,
   isRtl,
   onAddDevice,
   signalingStatus = 'connecting'
