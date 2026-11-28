@@ -41,7 +41,8 @@ import {
   ChatMessage,
   RelayFrameData
 } from '../types';
-import { RealSessionStats, formatDeskId } from '../utils/webrtc';
+import { RealSessionStats } from '../utils/webrtc';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 export interface HostCapabilitiesMeta {
   hasStream: boolean;
@@ -817,10 +818,8 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
             <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${realStream || sessionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}></div>
-            <span dir="ltr" className="font-mono font-bold text-white tracking-wider truncate inline-block">
-              {formatDeskId(device.id)}
-            </span>
-            <span dir="ltr" className="hidden sm:inline-block text-slate-400 text-[11px] truncate max-w-[140px]">
+            <DeskIdDisplay id={device.id} className="font-bold text-white tracking-wider truncate" />
+            <span dir="ltr" className="hidden sm:inline-block text-slate-400 text-[11px] truncate max-w-[140px] [direction:ltr] [unicode-bidi:isolate]">
               ({device.alias})
             </span>
           </div>
@@ -1399,6 +1398,10 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
                   ? isRtl
                     ? 'اتصال برقرار شد — در انتظار تصویر صفحه میزبان'
                     : 'Connected — Waiting for Host Display Stream'
+                  : sessionStatus === 'delivered'
+                  ? isRtl
+                    ? 'درخواست با موفقیت به صفحه سیستم مقصد رسید!'
+                    : 'Request Delivered to Target Device!'
                   : isRtl
                   ? `در حال برقراری ارتباط با ${device.name}...`
                   : `Connecting to ${device.name}...`}
@@ -1417,21 +1420,23 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
                   ? isRtl
                     ? 'میزبان اتصال را تایید کرد. به محض اینکه میزبان پنجره یا مانیتور خود را انتخاب کند، تصویر زنده اینجا نمایش داده می‌شود. همچنین می‌توانید همین الان از انتقال فایل، چت و ترمینال استفاده کنید.'
                     : 'Host approved the connection. Live video will appear as soon as the host selects a screen. File Transfer, Chat, and Terminal are ready now.'
+                  : sessionStatus === 'delivered'
+                  ? isRtl
+                    ? 'پنجره تایید اتصال هم‌اکنون روی صفحه سیستم مقصد نمایش داده شده است. به محض کلیک کاربر مقصد روی دکمه «تایید»، تصویر زنده و کنترل کامل اینجا باز می‌شود.'
+                    : 'The approval popup is now visible on the target machine. Video and control will start as soon as the remote user clicks Accept.'
                   : isRtl
-                  ? 'درخواست اتصال به سیستم مقصد ارسال شد. پس از تایید میزبان و شروع اشتراک مانیتور، تصویر زنده و کنترل کامل اینجا نمایش داده می‌شود.'
-                  : 'Waiting for host approval and display stream...'}
+                  ? 'در حال ارسال درخواست اتصال به سرور و تایید دریافت آن توسط سیستم مقصد...'
+                  : 'Sending connection request and verifying delivery to target machine...'}
               </p>
 
               <div className="flex flex-wrap items-center justify-center gap-3 text-xs font-mono text-slate-300">
                 <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center gap-2">
                   <span className="text-slate-400 font-sans">{isRtl ? 'شناسه مقصد:' : 'Target:'}</span>
-                  <span dir="ltr" className="text-red-400 font-bold inline-block">
-                    {formatDeskId(device.id)}
-                  </span>
+                  <DeskIdDisplay id={device.id} className="text-red-400 font-bold" />
                 </div>
                 <div className="px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800 flex items-center gap-2">
                   <span className="text-slate-400 font-sans">{isRtl ? 'وضعیت:' : 'State:'}</span>
-                  <span className={`font-bold font-sans ${sessionStatus === 'error' || sessionStatus === 'rejected' ? 'text-rose-400' : 'text-emerald-400'}`}>
+                  <span className={`font-bold font-sans ${sessionStatus === 'error' || sessionStatus === 'rejected' ? 'text-rose-400' : sessionStatus === 'delivered' ? 'text-amber-400' : 'text-emerald-400'}`}>
                     {sessionStatus === 'error'
                       ? isRtl
                         ? 'ناموفق'
@@ -1448,9 +1453,13 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
                       ? isRtl
                         ? 'متصل (در انتظار تصویر میزبان)'
                         : 'Connected (waiting stream)'
+                      : sessionStatus === 'delivered'
+                      ? isRtl
+                        ? 'تحویل داده شد ✓ — در انتظار کلیک تایید'
+                        : 'Delivered ✓ — Waiting for click'
                       : isRtl
-                      ? 'در انتظار تایید میزبان...'
-                      : 'Waiting approval...'}
+                      ? 'در حال ارسال و بررسی تحویل...'
+                      : 'Sending & verifying delivery...'}
                   </span>
                 </div>
               </div>

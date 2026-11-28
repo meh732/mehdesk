@@ -6,6 +6,7 @@ import {
   Globe
 } from 'lucide-react';
 import { MehLogo } from './MehLogo';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 interface HeaderProps {
   activeTab: 'dashboard' | 'devices' | 'host' | 'terminal' | 'file-manager' | 'session';
@@ -84,7 +85,7 @@ export const Header: React.FC<HeaderProps> = ({
                     : 'Disconnected'}
                 </span>
                 <span className="text-slate-600 mx-0.5 hidden sm:inline">|</span>
-                <span dir="ltr" className="text-slate-300 font-mono font-medium inline-block">{localId}</span>
+                <DeskIdDisplay id={localId} className="text-slate-300 font-medium" />
               </button>
             </div>
           </div>

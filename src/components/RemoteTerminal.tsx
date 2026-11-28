@@ -9,6 +9,7 @@ import {
   X,
   AlertCircle
 } from 'lucide-react';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 export interface TerminalLogEntry {
   id?: string;
@@ -94,8 +95,9 @@ export const RemoteTerminal: React.FC<RemoteTerminalProps> = ({
             <h2 className="text-sm font-bold text-white flex items-center gap-2 truncate">
               <span>{isRtl ? 'ترمینال واقعی ریموت' : 'Real Remote Shell & PowerShell'}</span>
               <span className="text-slate-500">•</span>
-              <span className="text-amber-400 font-mono text-xs truncate">
-                {remoteName} (<span dir="ltr" className="inline-block">{remoteId}</span>)
+              <span className="text-amber-400 font-mono text-xs truncate inline-flex items-center gap-1">
+                <span>{remoteName}</span>
+                <span>(<DeskIdDisplay id={remoteId} />)</span>
               </span>
             </h2>
             <div className="text-[11px] flex items-center gap-1.5 font-mono">

@@ -32,8 +32,9 @@ import {
   AlertTriangle
 } from 'lucide-react';
 import { Device, OSType } from '../types';
-import { normalizeDeskId, formatDeskId } from '../utils/webrtc';
+import { normalizeDeskId, formatDeskId, bidiLtr } from '../utils/webrtc';
 import { apiUrl, getServerBaseUrl, isTauriRuntime } from '../utils/serverConfig';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 interface AnyDeskDashboardProps {
   localId: string;
@@ -127,7 +128,7 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
   const handleWakeOnLan = (device: Device, e: React.MouseEvent) => {
     e.stopPropagation();
     const msg = isRtl
-      ? `درخواست بررسی اتصال یا بیدارباش برای ${device.name} (${device.id}) ثبت شد.`
+      ? `درخواست بررسی اتصال یا بیدارباش برای ${device.name} (${bidiLtr(formatDeskId(device.id))}) ثبت شد.`
       : `Wake/reconnect requested for ${device.name}.`;
     setStatusNotice(msg);
     setTimeout(() => setStatusNotice(null), 4000);
@@ -250,12 +251,11 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                 {isRtl ? 'آدرس اختصاصی شما برای اتصال همکاران:' : 'Your 9-Digit meh desk Address:'}
               </span>
               <div className="bg-[#11131a] border border-slate-800 rounded-xl p-3 flex items-center justify-between">
-                <div className="space-y-0.5">
-                  <span dir="ltr" className="font-mono text-2xl font-black text-red-400 tracking-wider inline-block">
-                    {formatDeskId(localId)}
-                  </span>
-                  <div className="text-[11px] text-slate-400 font-mono">
-                    Alias: <span dir="ltr" className="text-slate-200 inline-block">{alias}</span>
+                <div className="space-y-1">
+                  <DeskIdDisplay id={localId} className="text-2xl font-black text-red-400 tracking-wider" />
+                  <div className="text-[11px] text-slate-400 flex items-center gap-1.5">
+                    <span>{isRtl ? 'نام مستعار:' : 'Alias:'}</span>
+                    <span dir="ltr" className="text-slate-200 font-mono inline-block [direction:ltr] [unicode-bidi:isolate]">{alias}</span>
                   </div>
                 </div>
 
@@ -327,12 +327,14 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
               <div className="relative">
                 <input
                   type="text"
-                  dir="ltr"
+                  dir={remoteInput ? 'ltr' : isRtl ? 'rtl' : 'ltr'}
                   value={remoteInput}
                   onChange={(e) => setRemoteInput(e.target.value)}
                   onKeyDown={(e) => e.key === 'Enter' && handleQuickConnect('desktop')}
-                  placeholder={isRtl ? 'شناسه ریموت (مثال: 489 312 905)...' : 'Enter Remote ID or Alias (e.g. 489 312 905)...'}
-                  className={`w-full bg-[#11131a] border rounded-xl px-4 py-3 text-sm font-mono text-white placeholder-slate-500 focus:outline-none shadow-inner text-left ${
+                  placeholder={isRtl ? `شناسه ۹ رقمی مقصد یا نام مستعار (مثال: ${bidiLtr('489 312 905')})` : 'Enter Remote ID or Alias (e.g. 489 312 905)'}
+                  className={`w-full bg-[#11131a] border rounded-xl px-4 py-3 text-sm font-mono text-white placeholder-slate-500 focus:outline-none shadow-inner [unicode-bidi:isolate] ${
+                    remoteInput || !isRtl ? 'text-left [direction:ltr]' : 'text-right [direction:rtl]'
+                  } ${
                     isSelfId ? 'border-amber-500 focus:border-amber-400' : 'border-slate-700 focus:border-red-500'
                   }`}
                 />
@@ -415,8 +417,8 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                           className="flex items-center gap-1.5 hover:underline"
                           title={isRtl ? 'اتصال دسکتاپ ریموت' : 'Remote Desktop'}
                         >
-                          <span dir="ltr" className="font-mono font-bold inline-block">{peerId}</span>
-                          <span dir="ltr" className="text-[10px] text-emerald-300/80 inline-block">
+                          <DeskIdDisplay id={peerId} className="font-bold" />
+                          <span dir="ltr" className="text-[10px] text-emerald-300/80 inline-block [direction:ltr] [unicode-bidi:isolate]">
                             ({peer.alias || 'client'}{peer.isTauri ? ' • Desktop' : ''})
                           </span>
                         </button>
@@ -561,9 +563,9 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                           {device.name}
                         </div>
                         <div className="text-[11px] font-mono text-slate-400 flex items-center gap-1">
-                          <span dir="ltr" className="inline-block">{formatDeskId(device.id)}</span>
+                          <DeskIdDisplay id={device.id} />
                           <span className="text-slate-600">•</span>
-                          <span dir="ltr" className="text-slate-400 inline-block">{device.alias}</span>
+                          <span dir="ltr" className="text-slate-400 inline-block [direction:ltr] [unicode-bidi:isolate]">{device.alias}</span>
                         </div>
                       </div>
                     </div>
@@ -658,10 +660,11 @@ export const AnyDeskDashboard: React.FC<AnyDeskDashboardProps> = ({
                 <label className="block text-slate-400 mb-1">{isRtl ? 'شناسه ۹ رقمی مقصد (اختیاری - اگر دارید وارد کنید):' : 'Target 9-Digit Desk ID:'}</label>
                 <input
                   type="text"
+                  dir="ltr"
                   value={newDeskId}
                   onChange={(e) => setNewDeskId(e.target.value)}
                   placeholder="601 407 623"
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:outline-none focus:border-red-500"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono text-left [direction:ltr] [unicode-bidi:isolate] focus:outline-none focus:border-red-500"
                 />
               </div>
 

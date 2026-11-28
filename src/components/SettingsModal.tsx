@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { SessionPermissions } from '../types';
 import { getServerBaseUrl, setServerBaseUrl, normalizeServerBaseUrl, isTauriRuntime } from '../utils/serverConfig';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 interface SettingsModalProps {
   isOpen: boolean;
@@ -195,16 +196,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="bg-slate-900/80 p-4 rounded-xl border border-slate-800 space-y-3">
                 <div className="flex items-center justify-between">
                   <span className="font-semibold text-slate-200">{isRtl ? 'شناسه و نام مستعار سیستم' : 'Client ID & Custom Alias'}</span>
-                  <span dir="ltr" className="font-mono bg-slate-800 px-2.5 py-1 rounded text-red-400 font-bold border border-slate-700 inline-block">{localId}</span>
+                  <DeskIdDisplay id={localId} className="bg-slate-800 px-2.5 py-1 rounded text-red-400 font-bold border border-slate-700" />
                 </div>
                 <div>
                   <label className="block text-slate-400 mb-1">{isRtl ? 'نام مستعار درون سازمانی (Alias):' : 'Custom Alias:'}</label>
                   <input
                     type="text"
+                    dir="ltr"
                     value={alias}
                     onChange={(e) => setAlias(e.target.value)}
                     placeholder="my-pc-01@desk"
-                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono focus:border-red-500 focus:outline-none"
+                    className="w-full bg-slate-800 border border-slate-700 rounded-lg px-3 py-2 text-slate-100 font-mono text-left [direction:ltr] [unicode-bidi:isolate] focus:border-red-500 focus:outline-none"
                   />
                   <p className="text-[11px] text-slate-500 mt-1">
                     {isRtl ? 'همکاران می‌توانند با این نام مستعار به جای کد ۹ رقمی متصل شوند.' : 'Colleagues can connect via this alias instead of 9-digit code.'}

@@ -38,6 +38,8 @@ interface PeerClient {
   id: string;
   rawId?: string;
   ws: WebSocket;
+  isAlive: boolean;
+  lastSeenAt: number;
   alias?: string;
   isHost?: boolean;
   isTauri?: boolean;
@@ -53,8 +55,42 @@ interface PeerClient {
   };
 }
 
+interface PendingConnectionRequest {
+  requestId: string;
+  targetId: string;
+  fromId: string;
+  viewerWs: WebSocket;
+  payload: Record<string, any>;
+  acked: boolean;
+  createdAt: number;
+  retryTimer?: ReturnType<typeof setTimeout>;
+  expireTimer?: ReturnType<typeof setTimeout>;
+}
+
 const activeClients = new Map<string, PeerClient>();
 const rooms = new Map<string, Set<string>>(); // hostId -> Set of viewerIds
+const pendingRequests = new Map<string, PendingConnectionRequest>(); // requestId -> pending request
+
+function formatDeskIdServer(id: string | null | undefined): string {
+  if (!id) return "";
+  const digits = normalizeDeskId(id);
+  if (/^\d{9}$/.test(digits)) {
+    return `${digits.slice(0, 3)} ${digits.slice(3, 6)} ${digits.slice(6, 9)}`;
+  }
+  return id.toString().trim();
+}
+
+function bidiLtrServer(text: string): string {
+  return `\u2066${text}\u2069`;
+}
+
+function clearPendingRequest(requestId: string) {
+  const entry = pendingRequests.get(requestId);
+  if (!entry) return;
+  if (entry.retryTimer) clearTimeout(entry.retryTimer);
+  if (entry.expireTimer) clearTimeout(entry.expireTimer);
+  pendingRequests.delete(requestId);
+}
 
 // API: Check server health
 app.get("/api/health", (req, res) => {
@@ -956,18 +992,20 @@ app.get("/api/check-client/:id", (req, res) => {
   });
 });
 
-// API endpoint to get list of currently connected online devices
+// API endpoint to get list of currently connected online devices (only live OPEN sockets)
 app.get("/api/online-devices", (req, res) => {
-  const list = Array.from(activeClients.values()).map(c => ({
-    id: c.id,
-    rawId: c.rawId,
-    alias: c.alias,
-    isHost: c.isHost,
-    isTauri: !!c.isTauri,
-    hasStream: !!c.hasStream,
-    hasPassword: !!c.unattendedPassword,
-    deviceInfo: c.deviceInfo
-  }));
+  const list = Array.from(activeClients.values())
+    .filter((c) => c.ws && c.ws.readyState === WebSocket.OPEN)
+    .map((c) => ({
+      id: c.id,
+      rawId: c.rawId,
+      alias: c.alias,
+      isHost: c.isHost,
+      isTauri: !!c.isTauri,
+      hasStream: !!c.hasStream,
+      hasPassword: !!c.unattendedPassword,
+      deviceInfo: c.deviceInfo
+    }));
   res.json({ success: true, count: list.length, devices: list });
 });
 
@@ -986,12 +1024,60 @@ server.on("upgrade", (req, socket, head) => {
   }
 });
 
+// Periodic server-side WebSocket heartbeat sweep (purges zombie/half-open mobile & idle sockets)
+const HEARTBEAT_INTERVAL_MS = 15000;
+const heartbeatInterval = setInterval(() => {
+  const now = Date.now();
+  for (const [id, client] of activeClients.entries()) {
+    if (!client.ws || client.ws.readyState !== WebSocket.OPEN) {
+      activeClients.delete(id);
+      continue;
+    }
+    if (!client.isAlive && now - client.lastSeenAt > HEARTBEAT_INTERVAL_MS * 2) {
+      console.warn(`[WS] Terminating unresponsive zombie socket for peer: ${id}`);
+      activeClients.delete(id);
+      try {
+        client.ws.terminate();
+      } catch {
+        // ignore
+      }
+      continue;
+    }
+    client.isAlive = false;
+    try {
+      client.ws.ping();
+    } catch {
+      // ignore
+    }
+  }
+}, HEARTBEAT_INTERVAL_MS);
+heartbeatInterval.unref?.();
+
 wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
   let peerId: string = "";
+
+  ws.on("pong", () => {
+    if (peerId) {
+      const client = activeClients.get(peerId);
+      if (client && client.ws === ws) {
+        client.isAlive = true;
+        client.lastSeenAt = Date.now();
+      }
+    }
+  });
 
   ws.on("message", (rawMessage: string) => {
     try {
       const data = JSON.parse(rawMessage.toString());
+
+      // Mark peer alive on any incoming message
+      if (peerId) {
+        const selfClient = activeClients.get(peerId);
+        if (selfClient && selfClient.ws === ws) {
+          selfClient.isAlive = true;
+          selfClient.lastSeenAt = Date.now();
+        }
+      }
 
       switch (data.type) {
         // Register client ID (Host or Client)
@@ -1005,12 +1091,26 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
               activeClients.delete(peerId);
             }
           }
+
+          // Cleanly replace any stale/superseded socket for the same Desk ID
+          const prevSameId = activeClients.get(cleanId);
+          if (prevSameId && prevSameId.ws !== ws) {
+            try {
+              prevSameId.ws.terminate();
+            } catch {
+              // ignore
+            }
+          }
+
           peerId = cleanId;
+          const now = Date.now();
 
           activeClients.set(peerId, {
             id: peerId,
-            rawId: data.rawId || data.id,
+            rawId: formatDeskIdServer(data.rawId || data.id),
             ws,
+            isAlive: true,
+            lastSeenAt: now,
             alias: data.alias || `${peerId}@desk`,
             isHost: !!data.isHost,
             isTauri: !!data.isTauri,
@@ -1026,6 +1126,18 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
             id: peerId,
             status: "ready"
           }));
+
+          // Reconnect-safe delivery: flush any recent un-ACKed incoming requests queued for this peer
+          for (const reqEntry of pendingRequests.values()) {
+            if (reqEntry.targetId === peerId && !reqEntry.acked && now - reqEntry.createdAt < 15000) {
+              console.log(`[WS] Delivering queued incoming_connection (${reqEntry.requestId}) to reconnected peer ${peerId}`);
+              try {
+                ws.send(JSON.stringify(reqEntry.payload));
+              } catch {
+                // ignore
+              }
+            }
+          }
           break;
         }
 
@@ -1065,6 +1177,31 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
           break;
         }
 
+        // Target client explicitly confirms receipt of incoming_connection popup
+        case "incoming_connection_ack": {
+          const requestId = String(data.requestId || "");
+          const entry = pendingRequests.get(requestId);
+          if (entry && !entry.acked) {
+            entry.acked = true;
+            if (entry.retryTimer) clearTimeout(entry.retryTimer);
+            if (entry.expireTimer) clearTimeout(entry.expireTimer);
+            pendingRequests.delete(requestId);
+
+            console.log(`[WS] Delivery ACK received for request ${requestId} from target ${peerId || entry.targetId}`);
+            const viewer = findActiveClient(entry.fromId);
+            const notifyWs = viewer?.ws?.readyState === WebSocket.OPEN ? viewer.ws : entry.viewerWs;
+            if (notifyWs && notifyWs.readyState === WebSocket.OPEN) {
+              notifyWs.send(JSON.stringify({
+                type: "connect_request_delivered",
+                requestId,
+                targetId: entry.targetId,
+                fromId: entry.fromId
+              }));
+            }
+          }
+          break;
+        }
+
         // Connection request from viewer to host
         case "connect_request":
         case "request_connect": {
@@ -1072,6 +1209,23 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
           const targetHost = findActiveClient(targetQuery);
           const fromNormalized = normalizeDeskId(data.fromId || data.senderId || peerId);
           const mode = data.mode || "desktop";
+          const displayTarget = bidiLtrServer(formatDeskIdServer(targetQuery) || String(targetQuery || ""));
+
+          // Auto-bind sender socket if connect_request arrived right alongside registration
+          if (fromNormalized && !peerId) {
+            peerId = fromNormalized;
+            if (!activeClients.has(fromNormalized)) {
+              activeClients.set(fromNormalized, {
+                id: fromNormalized,
+                rawId: formatDeskIdServer(data.fromId || fromNormalized),
+                ws,
+                isAlive: true,
+                lastSeenAt: Date.now(),
+                alias: data.fromAlias || data.requesterName || `${fromNormalized}@desk`,
+                isHost: false
+              });
+            }
+          }
 
           console.log(`[WS] Connection request (${mode}) from '${fromNormalized}' to '${targetQuery}' -> Found: ${!!targetHost}`);
 
@@ -1080,7 +1234,7 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
             console.warn(`[WS] Client '${fromNormalized}' tried to connect to itself.`);
             ws.send(JSON.stringify({
               type: "connect_error",
-              message: `شما شناسه سیستم فعلی خودتان (${targetQuery}) را وارد کرده‌اید! در مه دسک برای برقراری ارتباط ریموت، باید شناسه کامپیوتر یا سرور مقصد را وارد نمایید.`
+              message: `شما شناسه سیستم فعلی خودتان (${displayTarget}) را وارد کرده‌اید! در مه دسک برای برقراری ارتباط ریموت، باید شناسه کامپیوتر یا سرور مقصد را وارد نمایید.`
             }));
             break;
           }
@@ -1103,17 +1257,19 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
                 ws.send(JSON.stringify({
                   type: "connect_error",
                   code: "invalid_password",
-                  message: `رمز عبور دسترسی بدون نظارت برای سیستم ${targetHost.alias || targetQuery} اشتباه است.`
+                  message: `رمز عبور دسترسی بدون نظارت برای سیستم ${targetHost.alias || displayTarget} اشتباه است.`
                 }));
                 break;
               }
               unattendedAuthorized = true;
             }
 
-            targetHost.ws.send(JSON.stringify({
+            const requestId = data.requestId || `req_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+            const incomingPayload = {
               type: "incoming_connection",
+              requestId,
               fromId: fromNormalized,
-              rawFromId: data.fromId || data.senderId || peerId,
+              rawFromId: formatDeskIdServer(data.fromId || data.senderId || fromNormalized),
               fromAlias: data.fromAlias || data.requesterName || `Client (${fromNormalized})`,
               fromDevice: data.fromDevice || data.requesterDevice || "Remote Client",
               requestType: data.requestType || "full_control",
@@ -1121,12 +1277,74 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
               requiresPassword: hasPassword,
               unattendedAuthorized,
               providedPassword: data.providedPassword
-            }));
+            };
+
+            // Track pending delivery so we verify receipt via incoming_connection_ack, retry once, and redeliver on reconnect
+            const pendingEntry: PendingConnectionRequest = {
+              requestId,
+              targetId: targetHost.id,
+              fromId: fromNormalized,
+              viewerWs: ws,
+              payload: incomingPayload,
+              acked: false,
+              createdAt: Date.now()
+            };
+
+            pendingEntry.retryTimer = setTimeout(() => {
+              const currentEntry = pendingRequests.get(requestId);
+              if (!currentEntry || currentEntry.acked) return;
+              const liveTarget = findActiveClient(currentEntry.targetId);
+              if (liveTarget && liveTarget.ws.readyState === WebSocket.OPEN) {
+                console.log(`[WS] Retrying un-ACKed incoming_connection (${requestId}) to ${currentEntry.targetId}`);
+                try {
+                  liveTarget.ws.ping();
+                  liveTarget.ws.send(JSON.stringify(currentEntry.payload));
+                } catch {
+                  // ignore
+                }
+              }
+            }, 2500);
+
+            pendingEntry.expireTimer = setTimeout(() => {
+              const currentEntry = pendingRequests.get(requestId);
+              if (!currentEntry || currentEntry.acked) return;
+              pendingRequests.delete(requestId);
+
+              // Target never acknowledged receipt: clean up dead socket and report honestly to viewer
+              const stuckTarget = activeClients.get(currentEntry.targetId);
+              if (stuckTarget && Date.now() - stuckTarget.lastSeenAt > 8000) {
+                console.warn(`[WS] Purging unresponsive target socket ${currentEntry.targetId} after un-ACKed request ${requestId}`);
+                activeClients.delete(currentEntry.targetId);
+                try {
+                  stuckTarget.ws.terminate();
+                } catch {
+                  // ignore
+                }
+              }
+
+              const viewer = findActiveClient(currentEntry.fromId);
+              const notifyWs = viewer?.ws?.readyState === WebSocket.OPEN ? viewer.ws : currentEntry.viewerWs;
+              if (notifyWs && notifyWs.readyState === WebSocket.OPEN) {
+                notifyWs.send(JSON.stringify({
+                  type: "connect_error",
+                  code: "delivery_timeout",
+                  message: `درخواست به سیستم مقصد (${displayTarget}) ارسال شد اما پاسخی از مرورگر مقصد دریافت نشد (احتمالاً صفحه در پس‌زمینه قفل شده یا اینترنت آن قطع شده است). لطفاً روی سیستم مقصد صفحه مه دسک را باز/تازه‌سازی کنید و دوباره تلاش نمایید.`
+                }));
+              }
+            }, 10500);
+
+            pendingRequests.set(requestId, pendingEntry);
+
+            try {
+              targetHost.ws.send(JSON.stringify(incomingPayload));
+            } catch (sendErr) {
+              console.warn(`[WS] Immediate send failed for target ${targetHost.id}:`, sendErr);
+            }
           } else {
             console.warn(`[WS] Target '${targetQuery}' (normalized: '${normalizeDeskId(targetQuery)}') not found among ${activeClients.size} active clients.`);
             ws.send(JSON.stringify({
               type: "connect_error",
-              message: `کامپیوتر مقصد با شناسه ${targetQuery} هم‌اکنون در سرور آنلاین نیست. اطمینان حاصل کنید مه دسک در سیستم مقصد باز بوده و چراغ وضعیت آن سبز است.`
+              message: `کامپیوتر مقصد با شناسه ${displayTarget} هم‌اکنون در سرور آنلاین نیست. اطمینان حاصل کنید مه دسک در سیستم مقصد باز بوده و چراغ وضعیت آن سبز است.`
             }));
           }
           break;
@@ -1138,6 +1356,17 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
           const viewer = findActiveClient(targetQuery);
           const fromHostNormalized = normalizeDeskId(data.hostId || peerId);
           const hostClient = findActiveClient(fromHostNormalized);
+
+          // If host responded directly before/without ack, clear matching pending request
+          if (data.requestId) {
+            clearPendingRequest(String(data.requestId));
+          } else {
+            for (const [rid, entry] of pendingRequests.entries()) {
+              if (entry.targetId === fromHostNormalized && entry.fromId === normalizeDeskId(targetQuery)) {
+                clearPendingRequest(rid);
+              }
+            }
+          }
 
           console.log(`[WS] Connect response from host '${fromHostNormalized}' for viewer '${targetQuery}': accepted=${data.accepted}, mode=${data.mode || 'desktop'}`);
 

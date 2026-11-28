@@ -13,9 +13,10 @@ import {
   ChevronUp
 } from 'lucide-react';
 import { SessionPermissions } from '../types';
-import { formatDeskId } from '../utils/webrtc';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 export interface IncomingRequestData {
+  requestId?: string;
   fromId: string;
   rawFromId?: string;
   requesterName: string;
@@ -45,27 +46,28 @@ export const IncomingConnectionDialog: React.FC<IncomingConnectionDialogProps> =
   const [isAccepting, setIsAccepting] = useState(false);
   const [countdown, setCountdown] = useState(45);
 
+  const requestKey = request ? `${request.requestId || ''}:${request.fromId}:${request.mode || 'desktop'}` : '';
+
   useEffect(() => {
     setPermissions(defaultPermissions);
     setIsAccepting(false);
-  }, [request, defaultPermissions]);
+    setCountdown(45);
+  }, [requestKey, defaultPermissions]);
 
   useEffect(() => {
     if (!request || isAccepting) return;
-    setCountdown(45);
     const interval = setInterval(() => {
-      setCountdown((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
-          onReject();
-          return 0;
-        }
-        return prev - 1;
-      });
+      setCountdown((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
 
     return () => clearInterval(interval);
-  }, [request, isAccepting, onReject]);
+  }, [requestKey, isAccepting]);
+
+  useEffect(() => {
+    if (request && !isAccepting && countdown === 0) {
+      onReject();
+    }
+  }, [countdown, request, isAccepting, onReject]);
 
   if (!request) return null;
 
@@ -96,7 +98,7 @@ export const IncomingConnectionDialog: React.FC<IncomingConnectionDialogProps> =
       : 'Remote Desktop Request';
 
   return (
-    <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200">
+    <div className="fixed inset-0 z-[100] bg-black/80 backdrop-blur-md flex items-center justify-center p-4 animate-in fade-in duration-200">
       <div className="bg-[#151824] border-2 border-red-500/80 rounded-3xl max-w-lg w-full shadow-2xl overflow-hidden relative text-slate-100 flex flex-col">
         {/* Animated Top Pulse Bar */}
         <div className="h-1.5 bg-gradient-to-r from-red-600 via-rose-500 to-amber-500 w-full animate-pulse" />
@@ -135,9 +137,7 @@ export const IncomingConnectionDialog: React.FC<IncomingConnectionDialogProps> =
           <div className="bg-slate-900/90 border border-slate-800 rounded-2xl p-4 space-y-3">
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">{isRtl ? 'شناسه ریموت درخواست‌کننده:' : 'Requester Remote ID:'}</span>
-              <span dir="ltr" className="text-red-400 font-mono font-bold tracking-wider inline-block">
-                {formatDeskId(request.rawFromId || request.fromId)}
-              </span>
+              <DeskIdDisplay id={request.rawFromId || request.fromId} className="text-red-400 font-bold tracking-wider" />
             </div>
             <div className="flex items-center justify-between text-xs">
               <span className="text-slate-400">{isRtl ? 'نوع دستگاه:' : 'Device Type:'}</span>

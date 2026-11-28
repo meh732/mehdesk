@@ -26,6 +26,7 @@ import {
 import { RemoteFile, FileTransferProgress } from '../types';
 import { LocalFileEntry } from '../utils/fileTransfer';
 import { isTauriRuntime, invokeTauri } from '../utils/serverConfig';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 interface FileManagerProps {
   remoteName?: string;
@@ -185,7 +186,7 @@ export const FileManager: React.FC<FileManagerProps> = ({
             <h2 className="text-sm font-bold text-white flex items-center gap-2 truncate">
               <span>{isRtl ? 'انتقال واقعی فایل meh desk' : 'meh desk Real File Transfer'}</span>
               <span className="text-slate-500">•</span>
-              <span dir="ltr" className="text-red-400 font-mono text-xs inline-block">{remoteId}</span>
+              <DeskIdDisplay id={remoteId} className="text-red-400 text-xs" />
             </h2>
             <div className="text-[11px] flex items-center gap-2 truncate">
               <span

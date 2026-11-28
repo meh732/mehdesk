@@ -104,6 +104,15 @@ export function formatDeskId(id: string | null | undefined): string {
   return id.toString().trim();
 }
 
+/**
+ * Wraps an ID or LTR token in Unicode Left-to-Right Isolate (LRI..PDI) so it
+ * never reverses when interpolated into Persian RTL strings, alerts, or placeholders.
+ */
+export function bidiLtr(text: string | null | undefined): string {
+  const val = (text || '').toString().trim();
+  return val ? `\u2066${val}\u2069` : '';
+}
+
 export class WebRtcClient {
   private ws: WebSocket | null = null;
   private peerConnection: RTCPeerConnection | null = null;
@@ -130,6 +139,10 @@ export class WebRtcClient {
 
   private pingTimer: any = null;
   private reconnectTimer: any = null;
+  private lastPongAt: number = Date.now();
+  private hasSentRegister: boolean = false;
+  private seenIncomingRequestIds: string[] = [];
+  private lifecycleBound = false;
   private pendingSignalsQueue: any[] = [];
   private iceCandidatesQueue: RTCIceCandidateInit[] = [];
   private cachedIceServers: RTCIceServer[] = [
@@ -173,7 +186,48 @@ export class WebRtcClient {
     this.localId = normalizeDeskId(localId);
     this.rawLocalId = formatDeskId(localId);
     this.loadIceServers();
+    this.bindLifecycleListeners();
     this.initWebSocket();
+  }
+
+  private handlePageWake = () => {
+    if (this.destroyed) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (!this.ws || this.ws.readyState === WebSocket.CLOSED || this.ws.readyState === WebSocket.CLOSING) {
+      this.initWebSocket();
+      return;
+    }
+    if (this.ws.readyState === WebSocket.OPEN) {
+      if (Date.now() - this.lastPongAt > 20000) {
+        this.reconnectServer();
+      } else {
+        try {
+          this.ws.send(JSON.stringify({ type: 'ping' }));
+        } catch {
+          this.reconnectServer();
+        }
+      }
+    }
+  };
+
+  private bindLifecycleListeners() {
+    if (this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = true;
+    window.addEventListener('online', this.handlePageWake);
+    window.addEventListener('focus', this.handlePageWake);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.handlePageWake);
+    }
+  }
+
+  private unbindLifecycleListeners() {
+    if (!this.lifecycleBound || typeof window === 'undefined') return;
+    this.lifecycleBound = false;
+    window.removeEventListener('online', this.handlePageWake);
+    window.removeEventListener('focus', this.handlePageWake);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.handlePageWake);
+    }
   }
 
   private async loadIceServers() {
@@ -220,41 +274,48 @@ export class WebRtcClient {
 
   public async sendRegistration() {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    let deviceInfo: any = {
+    const baseDeviceInfo: any = {
       os: navigator.platform || 'Web',
       name: localStorage.getItem('mehdesk_alias') || `${this.localId}@desk`,
       screenResolution: `${window.screen.width}x${window.screen.height}`,
       userAgent: navigator.userAgent
     };
 
+    const sendPayload = (deviceInfo: any) => {
+      if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      this.ws.send(
+        JSON.stringify({
+          type: 'register',
+          id: this.localId,
+          rawId: this.rawLocalId,
+          alias: localStorage.getItem('mehdesk_alias') || `${this.localId}@desk`,
+          isHost: this.isHost,
+          isTauri: isTauriRuntime(),
+          hasStream: !!this.localStream,
+          unattendedPassword: localStorage.getItem('mehdesk_password') || '',
+          deviceInfo
+        })
+      );
+      this.hasSentRegister = true;
+    };
+
+    // Send immediately and synchronously so no connect_request can ever race ahead of register
+    sendPayload(baseDeviceInfo);
+
     if (isTauriRuntime()) {
       try {
         const sys = await invokeTauri<any>('get_system_info');
-        if (sys) {
-          deviceInfo = {
+        if (sys && this.ws && this.ws.readyState === WebSocket.OPEN) {
+          sendPayload({
             os: sys.os,
             name: sys.hostname,
             screenResolution: `${sys.screen_width}x${sys.screen_height}`
-          };
+          });
         }
       } catch {
-        // fallback to browser navigator
+        // fallback already registered above
       }
     }
-
-    this.ws.send(
-      JSON.stringify({
-        type: 'register',
-        id: this.localId,
-        rawId: this.rawLocalId,
-        alias: localStorage.getItem('mehdesk_alias') || `${this.localId}@desk`,
-        isHost: this.isHost,
-        isTauri: isTauriRuntime(),
-        hasStream: !!this.localStream,
-        unattendedPassword: localStorage.getItem('mehdesk_password') || '',
-        deviceInfo
-      })
-    );
   }
 
   public updateLocalId(newId: string) {
@@ -265,6 +326,7 @@ export class WebRtcClient {
 
   private initWebSocket() {
     if (this.destroyed) return;
+    this.hasSentRegister = false;
     if (this.pingTimer) {
       clearInterval(this.pingTimer);
       this.pingTimer = null;
@@ -282,10 +344,13 @@ export class WebRtcClient {
 
     try {
       this.onConnectionStatusCallback?.('connecting_to_signaling');
-      this.ws = new WebSocket(wsUrl);
+      const socket = new WebSocket(wsUrl);
+      this.ws = socket;
 
-      this.ws.onopen = async () => {
-        await this.sendRegistration();
+      socket.onopen = () => {
+        if (this.ws !== socket || this.destroyed) return;
+        this.lastPongAt = Date.now();
+        this.sendRegistration();
         this.onConnectionStatusCallback?.('connected_to_signaling');
 
         while (this.pendingSignalsQueue.length > 0) {
@@ -294,13 +359,25 @@ export class WebRtcClient {
         }
 
         this.pingTimer = setInterval(() => {
-          if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-            this.ws.send(JSON.stringify({ type: 'ping' }));
+          if (this.ws !== socket || this.destroyed) return;
+          if (socket.readyState === WebSocket.OPEN) {
+            if (Date.now() - this.lastPongAt > 24000) {
+              console.warn('[WebRTC] Signaling pong timeout (>24s), forcing clean reconnect...');
+              this.reconnectServer();
+              return;
+            }
+            try {
+              socket.send(JSON.stringify({ type: 'ping' }));
+            } catch {
+              this.reconnectServer();
+            }
           }
-        }, 10000);
+        }, 9000);
       };
 
-      this.ws.onmessage = async (event) => {
+      socket.onmessage = async (event) => {
+        if (this.ws !== socket || this.destroyed) return;
+        this.lastPongAt = Date.now();
         try {
           const msg = JSON.parse(event.data);
           if (msg.type === 'pong') return;
@@ -310,18 +387,21 @@ export class WebRtcClient {
         }
       };
 
-      this.ws.onclose = () => {
+      socket.onclose = () => {
+        if (this.ws !== socket) return;
+        this.hasSentRegister = false;
         if (this.pingTimer) {
           clearInterval(this.pingTimer);
           this.pingTimer = null;
         }
         this.onConnectionStatusCallback?.('disconnected_from_signaling');
         if (!this.destroyed) {
-          this.reconnectTimer = setTimeout(() => this.initWebSocket(), 2500);
+          this.reconnectTimer = setTimeout(() => this.initWebSocket(), 2000);
         }
       };
 
-      this.ws.onerror = (err) => {
+      socket.onerror = (err) => {
+        if (this.ws !== socket) return;
         console.warn('[WebRTC] WS signaling socket error:', err);
       };
     } catch (err) {
@@ -479,7 +559,25 @@ export class WebRtcClient {
 
       case 'incoming_connection':
       case 'incoming_connection_request': {
+        // Immediately acknowledge delivery back to signaling server before UI side-effects
+        if (msg.requestId) {
+          this.sendSignal({
+            type: 'incoming_connection_ack',
+            requestId: msg.requestId,
+            fromId: msg.fromId || msg.senderId || msg.rawFromId
+          });
+          // Deduplicate retries of the exact same requestId
+          if (this.seenIncomingRequestIds.includes(String(msg.requestId))) {
+            break;
+          }
+          this.seenIncomingRequestIds.push(String(msg.requestId));
+          if (this.seenIncomingRequestIds.length > 50) {
+            this.seenIncomingRequestIds.shift();
+          }
+        }
+
         this.onIncomingRequestCallback?.({
+          requestId: msg.requestId,
           fromId: msg.fromId || msg.senderId || msg.rawFromId,
           rawFromId: msg.rawFromId || msg.fromId,
           requesterName: msg.fromAlias || msg.requesterName || `Client (${msg.fromId || msg.senderId})`,
@@ -489,6 +587,11 @@ export class WebRtcClient {
           unattendedAuthorized: !!msg.unattendedAuthorized,
           providedPassword: msg.providedPassword
         });
+        break;
+      }
+
+      case 'connect_request_delivered': {
+        this.onConnectionStatusCallback?.('request_delivered', msg);
         break;
       }
 
@@ -1344,7 +1447,7 @@ export class WebRtcClient {
 
   public sendSignal(data: any) {
     const packet = { senderId: this.localId, ...data };
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && (this.hasSentRegister || data.type === 'register')) {
       this.ws.send(JSON.stringify(packet));
     } else {
       this.pendingSignalsQueue.push(packet);
@@ -1421,6 +1524,7 @@ export class WebRtcClient {
 
   public disconnect() {
     this.destroyed = true;
+    this.unbindLifecycleListeners();
     this.endSession(true);
     if (this.pingTimer) {
       clearInterval(this.pingTimer);

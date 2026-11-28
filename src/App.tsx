@@ -10,7 +10,7 @@ import { SettingsModal } from './components/SettingsModal';
 import { IncomingConnectionDialog, IncomingRequestData } from './components/IncomingConnectionDialog';
 import { Device, SessionPermissions, RemoteFile, FileTransferProgress, ChatMessage, QualityPreset, RelayFrameData } from './types';
 import { INITIAL_COMPANY_DEVICES } from './utils/mockDevices';
-import { WebRtcClient, normalizeDeskId, formatDeskId } from './utils/webrtc';
+import { WebRtcClient, normalizeDeskId, formatDeskId, bidiLtr } from './utils/webrtc';
 import {
   isTauriRuntime,
   invokeTauri,
@@ -473,6 +473,9 @@ export default function App() {
         if (typeof details === 'string') {
           setSessionError(details);
         }
+      } else if (status === 'request_delivered') {
+        setSessionStatus((prev) => (prev === 'connecting' ? 'delivered' : prev));
+        setSessionError(null);
       } else if (status === 'accepted') {
         setSessionStatus('connected');
         setSessionError(null);
@@ -614,11 +617,34 @@ export default function App() {
     });
 
     rtc.onIncomingRequest(async (req: IncomingRequestData) => {
-      playIncomingChimeAlert();
-      if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
-        new Notification('مه دسک - درخواست اتصال جدید', {
-          body: `سیستم ${req.requesterName} (${req.fromId}) درخواست دسترسی ارسال کرده است.`
-        });
+      // Open modal immediately for manual approval so no browser Notification/Audio error can ever block it
+      if (!req.unattendedAuthorized) {
+        setIncomingRequest(req);
+      }
+
+      try {
+        playIncomingChimeAlert();
+      } catch {
+        // ignore audio errors
+      }
+
+      // Safe cross-platform notification (Android Chrome throws Illegal constructor on `new Notification`)
+      try {
+        if (typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+          const notifTitle = 'مه دسک - درخواست اتصال جدید';
+          const notifBody = `سیستم ${req.requesterName} (${bidiLtr(formatDeskId(req.rawFromId || req.fromId))}) درخواست دسترسی ارسال کرده است.`;
+          try {
+            new Notification(notifTitle, { body: notifBody });
+          } catch {
+            if (typeof navigator !== 'undefined' && 'serviceWorker' in navigator) {
+              navigator.serviceWorker.ready
+                .then((reg) => reg.showNotification?.(notifTitle, { body: notifBody }))
+                .catch(() => {});
+            }
+          }
+        }
+      } catch {
+        // ignore notification errors
       }
 
       const mode = req.mode || 'desktop';
@@ -1137,10 +1163,11 @@ export default function App() {
     const cleanLocalId = normalizeDeskId(localId);
 
     if (cleanId === cleanLocalId) {
+      const safeLocal = bidiLtr(formatDeskId(localId));
       setSessionError(
         isRtlRef.current
-          ? `⚠️ شما شناسه سیستم فعلی خودتان (${localId}) را وارد کرده‌اید!\n\nبرای تست روی یک کامپیوتر، یک تب ناشناس (Incognito) باز کنید تا شناسه مجزا دریافت نمایید.`
-          : `You entered your own Desk ID (${localId}). Please enter a remote computer's ID.`
+          ? `⚠️ شما شناسه سیستم فعلی خودتان (${safeLocal}) را وارد کرده‌اید!\n\nبرای تست روی یک کامپیوتر، یک تب ناشناس (Incognito) باز کنید تا شناسه مجزا دریافت نمایید.`
+          : `You entered your own Desk ID (${safeLocal}). Please enter a remote computer's ID.`
       );
       setActiveDevice(device);
       setActiveTab(mode === 'file' ? 'file-manager' : mode === 'terminal' ? 'terminal' : 'session');
@@ -1203,7 +1230,7 @@ export default function App() {
       );
       const dynamicDev: Device = match || {
         id: formattedParam,
-        name: `دستگاه ریموت (${formattedParam})`,
+        name: `دستگاه ریموت (${bidiLtr(formattedParam)})`,
         alias: `${normalizeDeskId(connectTargetParam)}@desk`,
         department: 'اتصال مستقیم',
         location: 'موبایل / کامپیوتر سازمانی',
@@ -1338,7 +1365,7 @@ export default function App() {
     );
     const target: Device = match || {
       id: formattedId,
-      name: `کامپیوتر سازمانی (${formattedId})`,
+      name: `کامپیوتر سازمانی (${bidiLtr(formattedId)})`,
       alias: `${cleanId}@desk`,
       department: 'اتصال ریموت',
       location: 'شبکه مرکزی',

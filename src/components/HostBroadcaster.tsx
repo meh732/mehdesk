@@ -29,6 +29,7 @@ import { SessionPermissions, ChatMessage, QualityPreset } from '../types';
 import { ScreenShareConsentModal } from './ScreenShareConsentModal';
 import { apiUrl, isTauriRuntime } from '../utils/serverConfig';
 import { formatDeskId } from '../utils/webrtc';
+import { DeskIdDisplay } from './DeskIdDisplay';
 
 interface HostBroadcasterProps {
   localId: string;
@@ -342,9 +343,7 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
                 <div className="text-sm font-bold text-white mt-0.5">{incomingRequest.requesterName}</div>
                 <div className="text-xs text-slate-400 font-mono mt-0.5 flex items-center gap-1.5 flex-wrap">
                   <span>ID:</span>
-                  <span dir="ltr" className="inline-block text-slate-200 font-bold">
-                    {formatDeskId(incomingRequest.fromId)}
-                  </span>
+                  <DeskIdDisplay id={incomingRequest.fromId} className="text-slate-200 font-bold" />
                   <span>| {incomingRequest.requesterDevice}</span>
                 </div>
               </div>
@@ -531,12 +530,9 @@ export const HostBroadcaster: React.FC<HostBroadcasterProps> = ({
                 {isRtl ? 'شناسه اختصاصی ۹ رقمی:' : 'Your 9-Digit ID:'}
               </label>
               <div className="flex items-center gap-2 bg-slate-900 border border-slate-800 rounded-xl p-2.5">
-                <span
-                  dir="ltr"
-                  className="font-mono text-lg font-black text-red-400 flex-1 tracking-wider text-center inline-block"
-                >
-                  {formattedLocalId}
-                </span>
+                <div className="flex-1 flex justify-center">
+                  <DeskIdDisplay id={formattedLocalId} className="text-lg font-black text-red-400 tracking-wider" />
+                </div>
                 <button
                   onClick={handleCopyId}
                   className="p-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 hover:text-white transition-colors"
