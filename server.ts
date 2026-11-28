@@ -1419,10 +1419,11 @@ wss.on("connection", (ws: WebSocket, req: http.IncomingMessage) => {
               senderId: normalizeDeskId(data.senderId || peerId)
             }));
           }
-          // Also forward directly to the OS Native Input Agent (Windows PowerShell / Linux xdotool)
+          // Also forward unwrapped input event directly to the OS Native Input Agent (Windows PowerShell / Linux xdotool)
           const agentWs = inputAgents.get(targetId);
           if (agentWs && agentWs.readyState === WebSocket.OPEN) {
-            agentWs.send(JSON.stringify(data));
+            const agentPayload = data.event && typeof data.event === "object" ? data.event : data;
+            agentWs.send(JSON.stringify(agentPayload));
           }
           break;
         }

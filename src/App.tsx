@@ -586,6 +586,13 @@ export default function App() {
 
     rtc.onTransportModeChange((mode) => {
       setTransportMode(mode);
+      if (mode === 'relay' && activeDeviceRef.current) {
+        showToast(
+          isRtlRef.current
+            ? 'حالت تصویر فوق‌سبک WebP فعال شد (مناسب VPN و اینترنت موبایل)'
+            : 'Ultra-Light WebP Relay active (VPN / mobile network mode)'
+        );
+      }
     });
 
     rtc.onQualityChange((preset) => {
@@ -1554,7 +1561,7 @@ export default function App() {
                 remoteName={activeDevice.name}
                 remoteId={activeDevice.id}
                 isRtl={isRtl}
-                onClose={() => setActiveTab(remoteStream ? 'session' : 'dashboard')}
+                onClose={() => setActiveTab(remoteStream || relayFrame ? 'session' : 'dashboard')}
                 connectionStatus={sessionStatus}
                 connectionError={sessionError}
                 localFiles={localFiles}
@@ -1590,7 +1597,7 @@ export default function App() {
                 onClearHistory={() => setTerminalHistory([])}
                 onExecuteCommand={handleExecuteTerminalCommand}
                 isExecuting={terminalExecuting}
-                onClose={() => setActiveTab(remoteStream ? 'session' : 'dashboard')}
+                onClose={() => setActiveTab(remoteStream || relayFrame ? 'session' : 'dashboard')}
               />
             ) : (
               renderSelectDevicePrompt(
@@ -1621,6 +1628,9 @@ export default function App() {
               onToggleRelayMode={(enabled) => {
                 setTransportMode(enabled ? 'relay' : 'webrtc');
                 rtcRef.current?.requestRelayMode(enabled, qualityPreset);
+              }}
+              onVideoFrameRendered={() => {
+                rtcRef.current?.notifyWebRtcVideoFrameRendered();
               }}
               onSendInput={(eventData) => {
                 rtcRef.current?.sendInputEvent(eventData);

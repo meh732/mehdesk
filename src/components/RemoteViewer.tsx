@@ -63,6 +63,7 @@ interface RemoteViewerProps {
   qualityPreset?: QualityPreset;
   onChangeQuality?: (preset: QualityPreset, keepAutoMode?: boolean) => void;
   onToggleRelayMode?: (enabled: boolean) => void;
+  onVideoFrameRendered?: () => void;
   onSendInput?: (eventData: any) => void;
   onSendPeerMessage?: (payload: Record<string, any>) => void;
   onGetStats?: () => Promise<RealSessionStats | null>;
@@ -88,6 +89,7 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   qualityPreset = 'auto',
   onChangeQuality,
   onToggleRelayMode,
+  onVideoFrameRendered,
   onSendInput,
   onSendPeerMessage,
   onGetStats,
@@ -101,9 +103,11 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
   sessionError
 }) => {
   const canControl = grantedPermissions ? grantedPermissions.allowMouseKeyboard : true;
+  const [videoHasFrame, setVideoHasFrame] = useState(false);
   const showRelayImage = Boolean(relayFrame && (transportMode === 'relay' || !realStream));
   const showVideoStream = Boolean(realStream && !showRelayImage);
-  const hasVisualFeed = showVideoStream || showRelayImage;
+  const hasStreamOrRelay = showVideoStream || showRelayImage;
+  const hasVisualFeed = showRelayImage || (showVideoStream && videoHasFrame);
 
   // Session settings
   const [quality, setQuality] = useState<QualityPreset>(qualityPreset);
@@ -243,7 +247,29 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
     };
   }, [updateVideoRect]);
 
-  // Attach real WebRTC stream & handle audio mute/autoplay
+  const checkVideoFrameReady = useCallback(() => {
+    const v = videoRef.current;
+    if (v && v.videoWidth > 0 && v.videoHeight > 0 && v.readyState >= 2) {
+      setVideoHasFrame((prev) => {
+        if (!prev) {
+          onVideoFrameRendered?.();
+        }
+        return true;
+      });
+      updateVideoRect();
+    }
+  }, [updateVideoRect, onVideoFrameRendered]);
+
+  // Reset frame-ready flag whenever WebRTC stream changes or relay image takes over
+  useEffect(() => {
+    if (!realStream || showRelayImage) {
+      setVideoHasFrame(false);
+      return;
+    }
+    setVideoHasFrame(false);
+  }, [realStream, showRelayImage]);
+
+  // Attach real WebRTC stream & handle audio mute/autoplay cleanly across mobile & desktop
   useEffect(() => {
     const video = videoRef.current;
     if (!video || !realStream || showRelayImage) return;
@@ -255,7 +281,17 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
       setAutoplayMutedNotice(true);
       video.play().catch(() => {});
     });
-  }, [realStream, showRelayImage]);
+    checkVideoFrameReady();
+  }, [realStream, showRelayImage, checkVideoFrameReady]);
+
+  // Safety check while waiting for first decoded WebRTC video frame
+  useEffect(() => {
+    if (!showVideoStream || videoHasFrame) return;
+    const poll = setInterval(() => {
+      checkVideoFrameReady();
+    }, 400);
+    return () => clearInterval(poll);
+  }, [showVideoStream, videoHasFrame, checkVideoFrameReady]);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -280,20 +316,20 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
 
   // Real WebRTC + Relay stats polling & Auto-Adaptive Quality for poor networks
   useEffect(() => {
-    if (!hasVisualFeed || !onGetStats) return;
+    if (!hasStreamOrRelay || !onGetStats) return;
     const timer = setInterval(async () => {
       const s = await onGetStats();
       if (!s) return;
       setStats(s);
 
-      // Automatic AnyDesk-style quality adaptation when preset is 'auto'
-      if (quality === 'auto' && transportMode === 'webrtc' && realStream) {
+      // Automatic AnyDesk-style stall recovery & quality adaptation
+      if (transportMode === 'webrtc' && realStream && !showRelayImage) {
         const lossDelta = Math.max(0, s.packetLoss - prevPacketLossRef.current);
         prevPacketLossRef.current = s.packetLoss;
 
         if (s.fps === 0) {
           zeroFpsStreakRef.current += 1;
-          if (zeroFpsStreakRef.current >= 4) {
+          if (zeroFpsStreakRef.current >= 3) {
             zeroFpsStreakRef.current = 0;
             onToggleRelayMode?.(true);
             showToast(
@@ -304,30 +340,32 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
           }
         } else {
           zeroFpsStreakRef.current = 0;
-          const poorNetwork = s.latencyMs > 360 || lossDelta > 10 || s.fps < 8;
-          if (poorNetwork && autoEffectivePresetRef.current !== 'ultra_low') {
-            autoEffectivePresetRef.current = 'ultra_low';
-            onChangeQuality?.('ultra_low', true);
-            showToast(
-              isRtl
-                ? 'نت ضعیف تشخیص داده شد — حالت فوق‌سبک و خوانا (220Kb/s) فعال شد'
-                : 'Weak network detected — switched to Ultra-Light crisp text mode'
-            );
-          } else if (
-            autoEffectivePresetRef.current === 'ultra_low' &&
-            s.latencyMs > 0 &&
-            s.latencyMs < 150 &&
-            lossDelta === 0 &&
-            s.fps >= 9
-          ) {
-            autoEffectivePresetRef.current = 'balanced';
-            onChangeQuality?.('balanced', true);
+          if (quality === 'auto') {
+            const poorNetwork = s.latencyMs > 360 || lossDelta > 10 || s.fps < 8;
+            if (poorNetwork && autoEffectivePresetRef.current !== 'ultra_low') {
+              autoEffectivePresetRef.current = 'ultra_low';
+              onChangeQuality?.('ultra_low', true);
+              showToast(
+                isRtl
+                  ? 'نت ضعیف تشخیص داده شد — حالت فوق‌سبک و خوانا (220Kb/s) فعال شد'
+                  : 'Weak network detected — switched to Ultra-Light crisp text mode'
+              );
+            } else if (
+              autoEffectivePresetRef.current === 'ultra_low' &&
+              s.latencyMs > 0 &&
+              s.latencyMs < 150 &&
+              lossDelta === 0 &&
+              s.fps >= 9
+            ) {
+              autoEffectivePresetRef.current = 'balanced';
+              onChangeQuality?.('balanced', true);
+            }
           }
         }
       }
     }, 1500);
     return () => clearInterval(timer);
-  }, [hasVisualFeed, onGetStats, quality, transportMode, realStream, onChangeQuality, onToggleRelayMode, isRtl, showToast]);
+  }, [hasStreamOrRelay, showRelayImage, onGetStats, quality, transportMode, realStream, onChangeQuality, onToggleRelayMode, isRtl, showToast]);
 
   // Fullscreen listener
   useEffect(() => {
@@ -812,215 +850,286 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
       ref={containerRef}
       className="fixed inset-0 z-50 bg-[#08090d] flex flex-col select-none overflow-hidden font-['Vazirmatn',sans-serif]"
     >
-      {/* TOP FLOATING TOOLBAR */}
-      <div className="bg-[#12141c]/95 backdrop-blur-md border-b border-slate-800/80 px-3 py-1.5 flex items-center justify-between text-xs z-30 shadow-xl gap-2">
-        {/* Left: Device identity & live WebRTC stats */}
-        <div className="flex items-center gap-3 min-w-0">
+      {/* TOP FLOATING TOOLBAR — Responsive 2-row on Mobile/Android, single-row on Desktop */}
+      <div className="bg-[#12141c]/95 backdrop-blur-md border-b border-slate-800/80 px-2.5 sm:px-3 py-1.5 flex flex-col lg:flex-row lg:items-center lg:justify-between text-xs z-30 shadow-xl gap-1.5 lg:gap-2">
+        {/* Row 1 (Mobile) / Left (Desktop): Identity, Transport Badge & Quick Session Controls */}
+        <div className="flex items-center justify-between gap-2 min-w-0">
           <div className="flex items-center gap-2 min-w-0">
-            <div className={`w-2.5 h-2.5 rounded-full shrink-0 ${realStream || sessionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'}`}></div>
-            <DeskIdDisplay id={device.id} className="font-bold text-white tracking-wider truncate" />
-            <span dir="ltr" className="hidden sm:inline-block text-slate-400 text-[11px] truncate max-w-[140px] [direction:ltr] [unicode-bidi:isolate]">
+            <div
+              className={`w-2.5 h-2.5 rounded-full shrink-0 ${
+                hasVisualFeed || sessionStatus === 'connected' ? 'bg-emerald-500 animate-pulse' : 'bg-amber-400'
+              }`}
+            ></div>
+            <DeskIdDisplay id={device.id} className="font-bold text-white tracking-wider text-xs sm:text-sm shrink-0" />
+            <span
+              className={`px-1.5 py-0.5 rounded text-[10px] font-bold shrink-0 border ${
+                transportMode === 'relay'
+                  ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                  : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+              }`}
+            >
+              {transportMode === 'relay' ? (isRtl ? 'WebP سبک' : 'WebP') : 'P2P'}
+            </span>
+            <span
+              dir="ltr"
+              className="hidden xl:inline-block text-slate-400 text-[11px] truncate max-w-[130px] [direction:ltr] [unicode-bidi:isolate]"
+            >
               ({device.alias})
             </span>
+
+            <div className="h-4 w-px bg-slate-700 hidden lg:block"></div>
+
+            <div className="hidden lg:flex items-center gap-2.5 text-[11px] font-mono text-slate-400">
+              <span className={`flex items-center gap-1 ${transportMode === 'relay' ? 'text-amber-400' : 'text-emerald-400'}`}>
+                <Wifi className="w-3 h-3" />
+                <span>{stats.latencyMs > 0 ? `${stats.latencyMs}ms` : '--'}</span>
+              </span>
+              <span>{stats.fps > 0 ? `${stats.fps} FPS` : '-- FPS'}</span>
+              <span>
+                {stats.bitrateKbps > 0
+                  ? stats.bitrateKbps >= 1000
+                    ? `${(stats.bitrateKbps / 1000).toFixed(1)} Mb/s`
+                    : `${stats.bitrateKbps} Kb/s`
+                  : '-- Kb/s'}
+              </span>
+              <span className={transportMode === 'relay' ? 'text-amber-300 font-bold' : 'text-slate-500'}>
+                {stats.codec} {stats.resolution !== '-' ? `• ${stats.resolution}` : ''}
+              </span>
+            </div>
           </div>
 
-          <div className="h-4 w-px bg-slate-700 hidden lg:block"></div>
-
-          <div className="hidden lg:flex items-center gap-3 text-[11px] font-mono text-slate-400">
-            <span className={`flex items-center gap-1 ${transportMode === 'relay' ? 'text-amber-400' : 'text-emerald-400'}`}>
-              <Wifi className="w-3 h-3" />
-              <span>{stats.latencyMs > 0 ? `${stats.latencyMs}ms` : '--'}</span>
-            </span>
-            <span>{stats.fps > 0 ? `${stats.fps} FPS` : '-- FPS'}</span>
-            <span>
-              {stats.bitrateKbps > 0
-                ? stats.bitrateKbps >= 1000
-                  ? `${(stats.bitrateKbps / 1000).toFixed(1)} Mb/s`
-                  : `${stats.bitrateKbps} Kb/s`
-                : '-- Kb/s'}
-            </span>
-            <span className={transportMode === 'relay' ? 'text-amber-300 font-bold' : 'text-slate-500'}>
-              {stats.codec} {stats.resolution !== '-' ? `• ${stats.resolution}` : ''}
-            </span>
+          {/* Mobile Primary Controls on Row 1 (never wraps, never crushes Desk ID) */}
+          <div className="flex lg:hidden items-center gap-1 shrink-0">
+            <button
+              onClick={() => setMobileTouchpadVisible(!mobileTouchpadVisible)}
+              className={`p-1.5 rounded-lg border transition-colors ${
+                mobileTouchpadVisible ? 'bg-amber-600 text-white border-amber-500' : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+              title={isRtl ? 'تاچ‌پد لمسی' : 'Virtual Trackpad'}
+            >
+              <Smartphone className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setMobileKeyboardVisible(!mobileKeyboardVisible)}
+              className={`p-1.5 rounded-lg border transition-colors ${
+                mobileKeyboardVisible ? 'bg-blue-600 text-white border-blue-500' : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+              title={isRtl ? 'کیبورد مجازی' : 'Virtual Keyboard'}
+            >
+              <KeyboardIcon className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={() => setChatOpen(!chatOpen)}
+              className={`p-1.5 rounded-lg border transition-colors ${
+                chatOpen ? 'bg-indigo-600 text-white border-indigo-500' : 'bg-slate-800 border-slate-700 text-slate-300'
+              }`}
+              title={isRtl ? 'چت آنلاین' : 'Live Chat'}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onOpenFileTransfer}
+              className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300"
+              title={isRtl ? 'انتقال فایل' : 'File Transfer'}
+            >
+              <FolderSync className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onOpenTerminal}
+              className="p-1.5 rounded-lg bg-slate-800 border border-slate-700 text-slate-300"
+              title={isRtl ? 'ترمینال ریموت' : 'Remote Terminal'}
+            >
+              <Terminal className="w-3.5 h-3.5" />
+            </button>
+            <button
+              onClick={onDisconnect}
+              className="bg-red-600 hover:bg-red-500 text-white px-2 py-1.5 rounded-lg font-bold text-xs flex items-center gap-1 shadow-md shadow-red-600/30"
+              title={isRtl ? 'قطع اتصال' : 'Disconnect'}
+            >
+              <PhoneOff className="w-3.5 h-3.5" />
+            </button>
           </div>
         </div>
 
-        {/* Center: Utility Controls */}
-        <div className="flex items-center gap-1 flex-wrap justify-center">
-          {/* Adaptive Quality Preset Selector */}
-          <div className="flex items-center bg-slate-800 border border-slate-700 rounded-lg px-1.5 py-0.5 text-[11px] text-slate-200">
-            <Gauge className="w-3.5 h-3.5 text-sky-400 shrink-0 ml-1" />
-            <select
-              value={quality}
-              onChange={(e) => {
-                const next = e.target.value as QualityPreset;
-                setQuality(next);
-                onChangeQuality?.(next);
+        {/* Row 2 (Mobile scrollable strip) / Center (Desktop): Quality, Low-Net WebP & Utility Controls */}
+        <div className="flex items-center gap-1.5 min-w-0">
+          <div className="flex items-center gap-1 overflow-x-auto scrollbar-none flex-1 lg:flex-initial py-0.5 lg:py-0">
+            {/* Adaptive Quality Preset Selector */}
+            <div className="flex items-center bg-slate-800 border border-slate-700 rounded-lg px-1.5 py-1 text-[11px] text-slate-200 shrink-0">
+              <Gauge className="w-3.5 h-3.5 text-sky-400 shrink-0 ml-1" />
+              <select
+                value={quality}
+                onChange={(e) => {
+                  const next = e.target.value as QualityPreset;
+                  setQuality(next);
+                  onChangeQuality?.(next);
+                  showToast(
+                    next === 'ultra_low'
+                      ? isRtl
+                        ? 'حالت فوق‌سبک (نت ضعیف، متن خوانا ~220Kb/s) اعمال شد'
+                        : 'Ultra-Low bandwidth crisp text mode active'
+                      : next === 'speed'
+                      ? isRtl
+                        ? 'حالت سرعت بالا (نت متوسط ~480Kb/s) اعمال شد'
+                        : 'Fast low-bandwidth mode active'
+                      : next === 'auto'
+                      ? isRtl
+                        ? 'تنظیم هوشمند کیفیت بر اساس سرعت اینترنت فعال شد'
+                        : 'Auto adaptive quality enabled'
+                      : isRtl
+                      ? 'کیفیت استریم به‌روزرسانی شد'
+                      : 'Stream quality updated'
+                  );
+                }}
+                className="bg-transparent text-slate-200 text-[11px] font-semibold focus:outline-none cursor-pointer"
+                title={isRtl ? 'کیفیت تصویر و مصرف اینترنت' : 'Stream Quality & Bandwidth'}
+              >
+                <option value="auto" className="bg-slate-900">
+                  {isRtl ? 'هوشمند' : 'Auto'}
+                </option>
+                <option value="ultra_low" className="bg-slate-900">
+                  {isRtl ? 'فوق‌سبک' : 'Ultra-Low'}
+                </option>
+                <option value="speed" className="bg-slate-900">
+                  {isRtl ? 'سرعت بالا' : 'Fast'}
+                </option>
+                <option value="balanced" className="bg-slate-900">
+                  {isRtl ? 'متعادل' : 'Balanced'}
+                </option>
+                <option value="best" className="bg-slate-900">
+                  {isRtl ? 'کیفیت بالا' : 'High'}
+                </option>
+              </select>
+            </div>
+
+            {/* 1-Tap Ultra-Light WebP Relay Toggle (Visible label on Mobile & Desktop) */}
+            <button
+              onClick={() => {
+                const nextRelay = transportMode !== 'relay';
+                onToggleRelayMode?.(nextRelay);
+                if (nextRelay && quality === 'best') {
+                  setQuality('ultra_low');
+                  onChangeQuality?.('ultra_low');
+                }
                 showToast(
-                  next === 'ultra_low'
+                  nextRelay
                     ? isRtl
-                      ? 'حالت فوق‌سبک (نت ضعیف، متن خوانا ~220Kb/s) اعمال شد'
-                      : 'Ultra-Low bandwidth crisp text mode active'
-                    : next === 'speed'
-                    ? isRtl
-                      ? 'حالت سرعت بالا (نت متوسط ~480Kb/s) اعمال شد'
-                      : 'Fast low-bandwidth mode active'
-                    : next === 'auto'
-                    ? isRtl
-                      ? 'تنظیم هوشمند کیفیت بر اساس سرعت اینترنت فعال شد'
-                      : 'Auto adaptive quality enabled'
+                      ? 'حالت نت ضعیف فعال شد: ارسال فریم‌های فشرده و سبک WebP روی تونل امن'
+                      : 'Low-Network Ultra-Light WebP Frame Relay enabled'
                     : isRtl
-                    ? 'کیفیت استریم به‌روزرسانی شد'
-                    : 'Stream quality updated'
+                    ? 'بازگشت به استریم مستقیم WebRTC P2P'
+                    : 'Switched back to direct WebRTC P2P stream'
                 );
               }}
-              className="bg-transparent text-slate-200 text-[11px] font-semibold focus:outline-none cursor-pointer"
-              title={isRtl ? 'کیفیت تصویر و مصرف اینترنت' : 'Stream Quality & Bandwidth'}
+              className={`px-2 py-1 rounded-lg border flex items-center gap-1 transition-colors text-[11px] font-bold shrink-0 whitespace-nowrap ${
+                transportMode === 'relay'
+                  ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                  : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-200'
+              }`}
+              title={
+                isRtl
+                  ? 'حالت مخصوص نت‌های ضعیف و فیلترشده (تبدیل صفحه به فریم‌های سبک WebP با متن خوانا)'
+                  : 'Low-Network Mode (Lightweight compressed WebP frames over TCP/WSS)'
+              }
             >
-              <option value="auto" className="bg-slate-900">
-                {isRtl ? 'هوشمند (Auto)' : 'Auto'}
-              </option>
-              <option value="ultra_low" className="bg-slate-900">
-                {isRtl ? 'فوق‌سبک (نت ضعیف)' : 'Ultra-Low Net'}
-              </option>
-              <option value="speed" className="bg-slate-900">
-                {isRtl ? 'سرعت بالا' : 'Fast / Light'}
-              </option>
-              <option value="balanced" className="bg-slate-900">
-                {isRtl ? 'متعادل' : 'Balanced'}
-              </option>
-              <option value="best" className="bg-slate-900">
-                {isRtl ? 'کیفیت بالا' : 'High Quality'}
-              </option>
-            </select>
+              <Zap className={`w-3.5 h-3.5 ${transportMode === 'relay' ? 'text-amber-400' : 'text-amber-300/80'}`} />
+              <span>
+                {transportMode === 'relay'
+                  ? isRtl
+                    ? 'فوق‌سبک WebP'
+                    : 'Light WebP'
+                  : isRtl
+                  ? 'نت ضعیف'
+                  : 'Low-Net'}
+              </span>
+            </button>
+
+            <button
+              onClick={() => setDisplayMode((m) => (m === 'fit' ? 'stretch' : 'fit'))}
+              className="hidden sm:flex items-center gap-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 px-2 py-1 rounded-lg text-[11px] shrink-0"
+              title={isRtl ? 'حالت نمایش صفحه' : 'Display Mode'}
+            >
+              <Sliders className="w-3.5 h-3.5 text-slate-400" />
+              <span>{displayMode === 'fit' ? 'Fit' : 'Stretch'}</span>
+            </button>
+
+            <button
+              onClick={toggleFullscreen}
+              className="hidden sm:flex p-1.5 rounded-lg border bg-slate-800 border-slate-700 text-slate-300 hover:text-white shrink-0"
+              title={isRtl ? 'تمام صفحه' : 'Fullscreen'}
+            >
+              {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+            </button>
+
+            <button
+              onClick={() => setAudioEnabled(!audioEnabled)}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                audioEnabled ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-red-950/40 border-red-800 text-red-400'
+              }`}
+              title={isRtl ? 'صدای سیستم ریموت' : 'Remote Audio'}
+            >
+              {audioEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            </button>
+
+            <button
+              onClick={() => setClipboardOpen(!clipboardOpen)}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                clipboardOpen ? 'bg-blue-600 text-white border-blue-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+              }`}
+              title={isRtl ? 'کلیپ‌بورد دوطرفه' : 'Clipboard Sync'}
+            >
+              <Clipboard className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={() => setWhiteboardActive(!whiteboardActive)}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                whiteboardActive ? 'bg-red-600 text-white border-red-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+              }`}
+              title={isRtl ? 'ابزار قلم و وایت‌برد' : 'Whiteboard Pen'}
+            >
+              <PenTool className="w-3.5 h-3.5" />
+            </button>
+
+            <button
+              onClick={handleToggleRecording}
+              className={`px-2 py-1 rounded-lg border flex items-center gap-1 transition-colors text-[11px] shrink-0 whitespace-nowrap ${
+                isRecording ? 'bg-rose-600 text-white border-rose-500 animate-pulse' : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
+              }`}
+              title={isRtl ? 'ضبط واقعی ویدیو WebM' : 'Record Session (.webm)'}
+            >
+              <Video className="w-3.5 h-3.5" />
+              <span>{isRecording ? `${recordingSeconds}s` : isRtl ? 'ضبط' : 'REC'}</span>
+            </button>
+
+            <button
+              onClick={() => {
+                const next = !privacyScreen;
+                setPrivacyScreen(next);
+                onSendPeerMessage?.({ type: 'session_control', action: 'privacy_screen', enabled: next });
+              }}
+              className={`p-1.5 rounded-lg border transition-colors shrink-0 ${
+                privacyScreen ? 'bg-purple-600 text-white border-purple-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
+              }`}
+              title={isRtl ? 'پرده خصوصی' : 'Privacy Screen'}
+            >
+              {privacyScreen ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+            </button>
           </div>
 
-          {/* 1-Click Ultra-Light WebP Relay Toggle (For Poor/Restricted Networks) */}
-          <button
-            onClick={() => {
-              const nextRelay = transportMode !== 'relay';
-              onToggleRelayMode?.(nextRelay);
-              if (nextRelay && quality === 'best') {
-                setQuality('ultra_low');
-                onChangeQuality?.('ultra_low');
-              }
-              showToast(
-                nextRelay
-                  ? isRtl
-                    ? 'حالت نت ضعیف فعال شد: ارسال فریم‌های فشرده و سبک WebP روی تونل امن'
-                    : 'Low-Network Ultra-Light WebP Frame Relay enabled'
-                  : isRtl
-                  ? 'بازگشت به استریم مستقیم WebRTC P2P'
-                  : 'Switched back to direct WebRTC P2P stream'
-              );
-            }}
-            className={`px-2 py-1 rounded-lg border flex items-center gap-1 transition-colors text-[11px] font-bold ${
-              transportMode === 'relay'
-                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
-                : 'bg-slate-800 hover:bg-slate-700 border-slate-700 text-slate-300'
-            }`}
-            title={
-              isRtl
-                ? 'حالت مخصوص نت‌های ضعیف و فیلترشده (تبدیل صفحه به فریم‌های سبک WebP با متن خوانا)'
-                : 'Low-Network Mode (Lightweight compressed WebP frames over TCP/WSS)'
-            }
-          >
-            <Zap className={`w-3.5 h-3.5 ${transportMode === 'relay' ? 'text-amber-400' : 'text-slate-400'}`} />
-            <span className="hidden md:inline">
-              {transportMode === 'relay'
-                ? isRtl
-                  ? 'فوق‌سبک WebP'
-                  : 'Light WebP'
-                : isRtl
-                ? 'نت ضعیف'
-                : 'Low-Net'}
-            </span>
-          </button>
-
-          <button
-            onClick={() => setDisplayMode((m) => (m === 'fit' ? 'stretch' : 'fit'))}
-            className="hidden sm:flex items-center gap-1 bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-300 px-2 py-1 rounded-lg text-[11px]"
-            title={isRtl ? 'حالت نمایش صفحه' : 'Display Mode'}
-          >
-            <Sliders className="w-3.5 h-3.5 text-slate-400" />
-            <span>{displayMode === 'fit' ? 'Fit' : 'Stretch'}</span>
-          </button>
-
-          <button
-            onClick={toggleFullscreen}
-            className="hidden sm:flex p-1.5 rounded-lg border bg-slate-800 border-slate-700 text-slate-300 hover:text-white"
-            title={isRtl ? 'تمام صفحه' : 'Fullscreen'}
-          >
-            {isFullscreen ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-          </button>
-
-          <button
-            onClick={() => setAudioEnabled(!audioEnabled)}
-            className={`p-1.5 rounded-lg border transition-colors ${
-              audioEnabled ? 'bg-slate-800 border-slate-700 text-slate-300' : 'bg-red-950/40 border-red-800 text-red-400'
-            }`}
-            title={isRtl ? 'صدای سیستم ریموت' : 'Remote Audio'}
-          >
-            {audioEnabled ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-          </button>
-
-          <button
-            onClick={() => setClipboardOpen(!clipboardOpen)}
-            className={`p-1.5 rounded-lg border transition-colors ${
-              clipboardOpen ? 'bg-blue-600 text-white border-blue-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
-            }`}
-            title={isRtl ? 'کلیپ‌بورد دوطرفه' : 'Clipboard Sync'}
-          >
-            <Clipboard className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={() => setWhiteboardActive(!whiteboardActive)}
-            className={`p-1.5 rounded-lg border transition-colors ${
-              whiteboardActive ? 'bg-red-600 text-white border-red-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
-            }`}
-            title={isRtl ? 'ابزار قلم و وایت‌برد' : 'Whiteboard Pen'}
-          >
-            <PenTool className="w-4 h-4" />
-          </button>
-
-          <button
-            onClick={handleToggleRecording}
-            className={`px-2 py-1 rounded-lg border flex items-center gap-1.5 transition-colors text-[11px] ${
-              isRecording ? 'bg-rose-600 text-white border-rose-500 animate-pulse' : 'bg-slate-800 border-slate-700 text-slate-300 hover:text-white'
-            }`}
-            title={isRtl ? 'ضبط واقعی ویدیو WebM' : 'Record Session (.webm)'}
-          >
-            <Video className="w-3.5 h-3.5" />
-            <span>{isRecording ? `${recordingSeconds}s` : isRtl ? 'ضبط' : 'REC'}</span>
-          </button>
-
-          <button
-            onClick={() => {
-              const next = !privacyScreen;
-              setPrivacyScreen(next);
-              onSendPeerMessage?.({ type: 'session_control', action: 'privacy_screen', enabled: next });
-            }}
-            className={`p-1.5 rounded-lg border transition-colors ${
-              privacyScreen ? 'bg-purple-600 text-white border-purple-500' : 'bg-slate-800 border-slate-700 text-slate-400 hover:text-white'
-            }`}
-            title={isRtl ? 'پرده خصوصی' : 'Privacy Screen'}
-          >
-            {privacyScreen ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-          </button>
-
-          {/* Actions Menu */}
-          <div className="relative">
+          {/* Actions Menu (Kept outside overflow-x-auto so dropdown never clips) */}
+          <div className="relative shrink-0">
             <button
               onClick={() => setActionsMenuOpen(!actionsMenuOpen)}
               className="bg-slate-800 hover:bg-slate-700 border border-slate-700 text-slate-200 px-2 py-1 rounded-lg text-[11px] flex items-center gap-1"
+              title={isRtl ? 'عملیات سیستم' : 'System Actions'}
             >
               <span className="hidden sm:inline">{isRtl ? 'عملیات' : 'Actions'}</span>
-              <ChevronDown className="w-3 h-3 text-slate-400" />
+              <ChevronDown className="w-3.5 h-3.5 text-slate-400" />
             </button>
 
             {actionsMenuOpen && (
-              <div className="absolute top-full right-0 mt-1 w-52 bg-[#181b26] border border-slate-700 rounded-xl shadow-2xl py-1 text-xs z-50">
+              <div className={`absolute top-full ${isRtl ? 'left-0' : 'right-0'} mt-1 w-52 bg-[#181b26] border border-slate-700 rounded-xl shadow-2xl py-1 text-xs z-50`}>
                 <button
                   onClick={() => sendKeyCombination('Ctrl+Alt+Del')}
                   className="w-full text-right px-3 py-2 text-slate-200 hover:bg-slate-800 flex items-center justify-between"
@@ -1059,8 +1168,8 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
           </div>
         </div>
 
-        {/* Right: Mobile tools, Files, Terminal, Chat & End */}
-        <div className="flex items-center gap-1 shrink-0">
+        {/* Right (Desktop only): Mobile tools, Files, Terminal, Chat & End */}
+        <div className="hidden lg:flex items-center gap-1 shrink-0">
           <button
             onClick={() => setMobileTouchpadVisible(!mobileTouchpadVisible)}
             className={`p-1.5 rounded-lg border transition-colors ${
@@ -1109,11 +1218,11 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
 
           <button
             onClick={onDisconnect}
-            className="bg-red-600 hover:bg-red-500 text-white px-2.5 sm:px-3 py-1 rounded-lg font-bold text-xs flex items-center gap-1.5 shadow-md shadow-red-600/30 transition-all ml-1"
+            className="bg-red-600 hover:bg-red-500 text-white px-3 py-1 rounded-lg font-bold text-xs flex items-center gap-1.5 shadow-md shadow-red-600/30 transition-all mr-1"
             title={isRtl ? 'قطع اتصال' : 'Disconnect'}
           >
             <PhoneOff className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">{isRtl ? 'قطع ریموت' : 'End'}</span>
+            <span>{isRtl ? 'قطع ریموت' : 'End'}</span>
           </button>
         </div>
       </div>
@@ -1351,16 +1460,72 @@ export const RemoteViewer: React.FC<RemoteViewerProps> = ({
               }`}
             />
           ) : showVideoStream ? (
-            <video
-              ref={videoRef}
-              autoPlay
-              playsInline
-              muted={!audioEnabled}
-              onLoadedMetadata={updateVideoRect}
-              className={`w-full h-full max-h-full cursor-crosshair ${
-                displayMode === 'stretch' ? 'object-fill' : 'object-contain'
-              }`}
-            />
+            <>
+              <video
+                ref={videoRef}
+                autoPlay
+                playsInline
+                muted={!audioEnabled}
+                onLoadedMetadata={updateVideoRect}
+                onLoadedData={checkVideoFrameReady}
+                onPlaying={checkVideoFrameReady}
+                onResize={checkVideoFrameReady}
+                className={`w-full h-full max-h-full cursor-crosshair ${
+                  displayMode === 'stretch' ? 'object-fill' : 'object-contain'
+                }`}
+              />
+              {!videoHasFrame && (
+                <div className="absolute inset-0 z-10 bg-[#08090d]/92 backdrop-blur-sm flex flex-col items-center justify-center p-6 text-center select-none">
+                  <div className="w-16 h-16 rounded-2xl bg-emerald-500/15 border border-emerald-500/40 text-emerald-400 flex items-center justify-center mb-4 shadow-xl">
+                    {transportMode === 'relay' ? (
+                      <Zap className="w-8 h-8 text-amber-400 animate-pulse" />
+                    ) : (
+                      <Monitor className="w-8 h-8 animate-pulse" />
+                    )}
+                  </div>
+                  <h3 className="text-base sm:text-lg font-bold text-white mb-2">
+                    {transportMode === 'relay'
+                      ? isRtl
+                        ? 'حالت فوق‌سبک WebP فعال شد — در حال دریافت تصویر...'
+                        : 'Ultra-Light WebP Relay Active — Receiving first frame...'
+                      : isRtl
+                      ? 'اتصال برقرار شد — در حال دریافت تصویر زنده...'
+                      : 'Connected — Receiving live display stream...'}
+                  </h3>
+                  <p className="text-xs text-slate-400 max-w-md mb-5 leading-relaxed">
+                    {transportMode === 'relay'
+                      ? isRtl
+                        ? 'تصویر میزبان از طریق تونل امن WebSocket (عبور از VPN و اینترنت موبایل) در حال ارسال است. اگر هنوز تصویری نیامده مطمئن شوید روی سیستم میزبان اشتراک صفحه فعال است.'
+                        : 'Streaming via secure WebSocket tunnel (works over VPN & 4G). Ensure screen sharing is active on the host.'
+                      : isRtl
+                      ? 'در حال برقراری پخش مستقیم P2P؛ در صورت استفاده از VPN یا اینترنت موبایل (4G)، حالت فوق‌سبک WebP ظرف ۳ ثانیه به‌صورت خودکار فعال می‌شود.'
+                      : 'Negotiating direct P2P video. On VPN or 4G networks, Ultra-Light WebP Relay engages automatically within 3 seconds.'}
+                  </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                    <button
+                      onClick={() => {
+                        setQuality('ultra_low');
+                        onChangeQuality?.('ultra_low');
+                        onToggleRelayMode?.(true);
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-amber-600 hover:bg-amber-500 text-white text-xs font-bold flex items-center gap-2 shadow-lg shadow-amber-600/25 transition-colors"
+                    >
+                      <Zap className="w-4 h-4" />
+                      <span>
+                        {isRtl ? 'نمایش فوری تصویر (حالت فوق‌سبک WebP)' : 'Switch Now to Ultra-Light WebP'}
+                      </span>
+                    </button>
+                    <button
+                      onClick={onOpenFileTransfer}
+                      className="px-3.5 py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 text-xs font-bold flex items-center gap-1.5"
+                    >
+                      <FolderSync className="w-4 h-4 text-blue-400" />
+                      <span>{isRtl ? 'انتقال فایل' : 'Files'}</span>
+                    </button>
+                  </div>
+                </div>
+              )}
+            </>
           ) : (
             <div className="w-full h-full max-w-4xl max-h-[640px] flex flex-col items-center justify-center p-6 sm:p-8 text-center select-none overflow-y-auto">
               <div className="relative mb-5">
