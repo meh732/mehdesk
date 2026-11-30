@@ -551,18 +551,143 @@ build_tauri_windows_exe() {
 }
 
 uninstall_mehdesk() {
-    echo -e "\n${BOLD}${RED}=== Uninstalling meh desk ===${NC}\n"
-    read -p "Are you sure you want to remove meh desk? (y/N): " CONFIRM
-    if [[ "$CONFIRM" =~ ^[Yy]$ ]]; then
-        create_backup "pre_uninstall"
-        systemctl stop ${SERVICE_NAME} || true
-        systemctl disable ${SERVICE_NAME} || true
-        rm -f /etc/systemd/system/${SERVICE_NAME}.service
-        systemctl daemon-reload
-        rm -rf "${INSTALL_DIR}"
-        echo -e "${GREEN}meh desk removed.${NC}"
+    local skip_confirm="${1:-false}"
+    echo -e "\n${BOLD}${RED}=== Complete Uninstall of meh desk ===${NC}\n"
+    if [ "$skip_confirm" != "true" ]; then
+        read -p "Are you sure you want to completely remove meh desk (service, files, CLI, Nginx, SSL, firewall rule & swapfile)? (y/N): " CONFIRM
+        if [[ ! "$CONFIRM" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+            echo -e "${CYAN}Uninstall cancelled.${NC}"
+            return 0
+        fi
     fi
+
+    set +e
+
+    local configured_port=""
+    local configured_domain=""
+    if [ -f "${ENV_FILE}" ]; then
+        configured_port=$(grep -E '^PORT=' "${ENV_FILE}" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+        configured_domain=$(grep -E '^DOMAIN=' "${ENV_FILE}" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/sites-available/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/sites-available/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/conf.d/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/conf.d/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ "$configured_domain" = "_" ] || [ "$configured_domain" = "localhost" ]; then
+        configured_domain=""
+    fi
+
+    # Optional remote backup to Telegram/Bale sent from /tmp (never left on disk)
+    if [ -f "${ENV_FILE}" ]; then
+        source "${ENV_FILE}" 2>/dev/null || true
+        local tg_token="${TELEGRAM_BOT_TOKEN:-$TG_BOT_TOKEN}"
+        local tg_chat="${TELEGRAM_ADMIN_CHAT_ID:-$TG_CHAT_ID}"
+        local bale_token="${BALE_BOT_TOKEN:-$BALE_BOT_TOKEN}"
+        local bale_chat="${BALE_ADMIN_CHAT_ID:-$BALE_CHAT_ID}"
+        if { [ -n "$tg_token" ] && [ -n "$tg_chat" ]; } || { [ -n "$bale_token" ] && [ -n "$bale_chat" ]; }; then
+            local tmp_bak="/tmp/mehdesk_pre_uninstall_$(date +%Y%m%d_%H%M%S).tar.gz"
+            tar -czf "$tmp_bak" -C "${INSTALL_DIR}" .env 2>/dev/null || true
+            local cap="📦 Pre-uninstall backup for meh desk (${HOSTNAME:-server})"
+            send_to_telegram "$tg_token" "$tg_chat" "$tmp_bak" "$cap"
+            send_to_bale "$bale_token" "$bale_chat" "$tmp_bak" "$cap"
+            rm -f "$tmp_bak" 2>/dev/null || true
+        fi
+    fi
+
+    cd /tmp 2>/dev/null || cd /
+
+    echo -e "${CYAN}[1/6] Stopping and removing Systemd services & processes...${NC}"
+    for svc in "${SERVICE_NAME}" "anydesk-remote"; do
+        systemctl stop "${svc}" 2>/dev/null || true
+        systemctl disable "${svc}" 2>/dev/null || true
+        systemctl kill "${svc}" 2>/dev/null || true
+        rm -f "/etc/systemd/system/${svc}.service" \
+              "/etc/systemd/system/multi-user.target.wants/${svc}.service" \
+              "/lib/systemd/system/${svc}.service" \
+              "/usr/lib/systemd/system/${svc}.service" 2>/dev/null || true
+        rm -rf "/etc/systemd/system/${svc}.service.d" 2>/dev/null || true
+        systemctl reset-failed "${svc}" 2>/dev/null || true
+    done
+    systemctl daemon-reload 2>/dev/null || true
+
+    pkill -9 -f "${INSTALL_DIR}/dist/server" 2>/dev/null || true
+    pkill -9 -f "${INSTALL_DIR}/server.ts" 2>/dev/null || true
+    pkill -9 -f "mehdesk-agent-linux" 2>/dev/null || true
+    pkill -9 -f "/opt/anydesk-remote" 2>/dev/null || true
+
+    echo -e "${CYAN}[2/6] Removing Nginx configs & SSL certificates...${NC}"
+    rm -f /etc/nginx/sites-available/mehdesk.conf \
+          /etc/nginx/sites-enabled/mehdesk.conf \
+          /etc/nginx/conf.d/mehdesk.conf 2>/dev/null || true
+    if [ -n "$configured_domain" ]; then
+        if [ -f "/etc/nginx/sites-available/${configured_domain}.conf" ] && grep -qE "127\.0\.0\.1:${configured_port:-3000}|mehdesk" "/etc/nginx/sites-available/${configured_domain}.conf" 2>/dev/null; then
+            rm -f "/etc/nginx/sites-available/${configured_domain}.conf" \
+                  "/etc/nginx/sites-enabled/${configured_domain}.conf" \
+                  "/etc/nginx/conf.d/${configured_domain}.conf" 2>/dev/null || true
+        fi
+        if command -v certbot >/dev/null 2>&1; then
+            if certbot certificates 2>/dev/null | grep -q "Certificate Name: ${configured_domain}"; then
+                certbot delete --cert-name "${configured_domain}" --non-interactive 2>/dev/null || true
+            fi
+        fi
+        rm -rf "/etc/letsencrypt/live/${configured_domain}" \
+               "/etc/letsencrypt/archive/${configured_domain}" \
+               "/etc/letsencrypt/renewal/${configured_domain}.conf" 2>/dev/null || true
+    fi
+    if command -v nginx >/dev/null 2>&1; then
+        nginx -t >/dev/null 2>&1 && (systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true)
+    fi
+
+    echo -e "${CYAN}[3/6] Removing firewall port rules...${NC}"
+    if [ -n "$configured_port" ] && [[ "$configured_port" =~ ^[0-9]+$ ]] && [ "$configured_port" != "22" ] && [ "$configured_port" != "80" ] && [ "$configured_port" != "443" ]; then
+        if command -v ufw >/dev/null 2>&1; then
+            ufw delete allow "${configured_port}/tcp" 2>/dev/null || true
+        fi
+        if command -v firewall-cmd >/dev/null 2>&1; then
+            firewall-cmd --permanent --remove-port="${configured_port}/tcp" 2>/dev/null || true
+            firewall-cmd --reload 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[4/6] Removing Tauri build swapfile (if present)...${NC}"
+    if [ -f /swapfile_mehdesk ]; then
+        swapoff /swapfile_mehdesk 2>/dev/null || true
+        rm -f /swapfile_mehdesk 2>/dev/null || true
+    fi
+    if [ -f /etc/fstab ]; then
+        sed -i '\|/swapfile_mehdesk|d' /etc/fstab 2>/dev/null || true
+    fi
+
+    echo -e "${CYAN}[5/6] Removing installation directory, logs, caches & legacy directories...${NC}"
+    rm -rf "${INSTALL_DIR}" "/opt/anydesk-remote" /var/log/mehdesk* /tmp/mehdesk* /tmp/anydesk* 2>/dev/null || true
+    rm -rf /root/.config/com.mehdesk.remotehub.portable \
+           /root/.local/share/com.mehdesk.remotehub.portable \
+           /root/.cache/com.mehdesk.remotehub.portable 2>/dev/null || true
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        local user_home
+        user_home=$(eval echo "~${SUDO_USER}" 2>/dev/null || true)
+        if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+            rm -rf "${user_home}/.config/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.local/share/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.cache/com.mehdesk.remotehub.portable" 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[6/6] Removing CLI management command (/usr/local/bin/mehdesk)...${NC}"
+    rm -f /usr/local/bin/mehdesk /usr/bin/mehdesk 2>/dev/null || true
+    hash -r 2>/dev/null || true
+
+    echo -e "\n${GREEN}${BOLD}✔ meh desk and all associated configs, services, and files have been completely removed.${NC}\n"
 }
+
+if [[ "${1:-}" =~ ^(--uninstall|-u|uninstall)$ ]]; then
+    show_banner
+    check_root
+    uninstall_mehdesk "$([[ "${2:-}" =~ ^(-y|--yes)$ ]] && echo "true" || echo "false")"
+    exit 0
+fi
 
 # Main Interactive Menu
 show_banner

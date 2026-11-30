@@ -418,30 +418,121 @@ option_update() {
 # OPTION 3: UNINSTALL (MANDATORY BACKUP TO BALE & TELEGRAM BEFORE REMOVAL)
 # ==============================================================================
 option_uninstall() {
+    local skip_confirm="${1:-false}"
     echo -e "${RED}${BOLD}>>> مرحله ۳: حذف و پاکسازی کامل نرم‌افزار (Uninstall)<<<${NC}"
-    echo -e "${YELLOW}توجه: قبل از حذف، یک نسخه پشتیبان اضطراری نهایی تهیه و به بات بله و تلگرام ارسال می‌شود.${NC}"
-    read -rp "⚠️ آیا از حذف کامل نرم‌افزار AnyDesk Remote اطمینان دارید؟ (yes/no): " CONFIRM
-    if [ "$CONFIRM" != "yes" ] && [ "$CONFIRM" != "y" ]; then
-        echo -e "${CYAN}عملیات حذف لغو گردید.${NC}"
-        return 0
+    echo -e "${YELLOW}توجه: قبل از حذف، در صورت تنظیم ربات بله/تلگرام یک نسخه پشتیبان اضطراری نهایی ارسال شده و سپس تمام فایل‌ها، سرویس‌ها، تنظیمات Nginx و پورت‌ها به‌طور کامل از سرور پاک می‌شوند.${NC}"
+    if [ "$skip_confirm" != "true" ]; then
+        read -rp "⚠️ آیا از حذف کامل و پاکسازی صددرصدی نرم‌افزار اطمینان دارید؟ (yes/no): " CONFIRM
+        if [[ ! "$CONFIRM" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+            echo -e "${CYAN}عملیات حذف لغو گردید.${NC}"
+            return 0
+        fi
     fi
 
-    echo -e "\n${CYAN}[1/3] ایجاد و ارسال بکاپ اضطراری نهایی به بله و تلگرام...${NC}"
-    create_and_send_backup "emergency_uninstall"
+    set +e
 
-    echo -e "${CYAN}[2/3] در حال متوقف‌سازی و حذف سرویس Systemd...${NC}"
-    systemctl stop "${SERVICE_NAME}" 2>/dev/null || true
-    systemctl disable "${SERVICE_NAME}" 2>/dev/null || true
-    rm -f "/etc/systemd/system/${SERVICE_NAME}.service"
-    systemctl daemon-reload
+    local configured_port=""
+    local configured_domain=""
+    if [ -f "${CONFIG_FILE}" ]; then
+        configured_port=$(grep -o '"port"[[:space:]]*:[[:space:]]*[0-9]*' "${CONFIG_FILE}" 2>/dev/null | grep -o '[0-9]*' | head -n 1)
+        configured_domain=$(grep -o '"domain"[[:space:]]*:[[:space:]]*"[^"]*"' "${CONFIG_FILE}" 2>/dev/null | cut -d'"' -f4)
+    fi
+    if [ -z "$configured_port" ] && [ -f "/usr/local/mehdesk/.env" ]; then
+        configured_port=$(grep -E '^PORT=' "/usr/local/mehdesk/.env" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/sites-available/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/sites-available/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/conf.d/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/conf.d/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ "$configured_domain" = "_" ] || [ "$configured_domain" = "localhost" ]; then
+        configured_domain=""
+    fi
 
-    echo -e "${CYAN}[3/3] در حال پاکسازی فایل‌های برنامه در ${INSTALL_DIR}...${NC}"
-    # Keep backups directory if user wants, remove app files
-    rm -rf "${INSTALL_DIR}/dist" "${INSTALL_DIR}/node_modules" "${INSTALL_DIR}/src" 2>/dev/null || true
+    echo -e "\n${CYAN}[1/5] ارسال بکاپ اضطراری نهایی (در صورت تنظیم ربات بله/تلگرام)...${NC}"
+    create_and_send_backup "emergency_uninstall" || true
+
+    cd /tmp 2>/dev/null || cd /
+
+    echo -e "${CYAN}[2/5] متوقف‌سازی و حذف کامل سرویس Systemd و پردازش‌ها...${NC}"
+    for svc in "${SERVICE_NAME}" "mehdesk"; do
+        systemctl stop "${svc}" 2>/dev/null || true
+        systemctl disable "${svc}" 2>/dev/null || true
+        systemctl kill "${svc}" 2>/dev/null || true
+        rm -f "/etc/systemd/system/${svc}.service" \
+              "/etc/systemd/system/multi-user.target.wants/${svc}.service" \
+              "/lib/systemd/system/${svc}.service" \
+              "/usr/lib/systemd/system/${svc}.service" 2>/dev/null || true
+        rm -rf "/etc/systemd/system/${svc}.service.d" 2>/dev/null || true
+        systemctl reset-failed "${svc}" 2>/dev/null || true
+    done
+    systemctl daemon-reload 2>/dev/null || true
+
+    pkill -9 -f "${INSTALL_DIR}" 2>/dev/null || true
+    pkill -9 -f "/usr/local/mehdesk/dist/server" 2>/dev/null || true
+    pkill -9 -f "/usr/local/mehdesk/server.ts" 2>/dev/null || true
+    pkill -9 -f "mehdesk-agent-linux" 2>/dev/null || true
+
+    echo -e "${CYAN}[3/5] پاکسازی تنظیمات Nginx و گواهی SSL و فایروال...${NC}"
+    rm -f /etc/nginx/sites-available/mehdesk.conf \
+          /etc/nginx/sites-enabled/mehdesk.conf \
+          /etc/nginx/conf.d/mehdesk.conf 2>/dev/null || true
+    if [ -n "$configured_domain" ]; then
+        rm -f "/etc/nginx/sites-available/${configured_domain}.conf" \
+              "/etc/nginx/sites-enabled/${configured_domain}.conf" \
+              "/etc/nginx/conf.d/${configured_domain}.conf" 2>/dev/null || true
+        if command -v certbot >/dev/null 2>&1; then
+            if certbot certificates 2>/dev/null | grep -q "Certificate Name: ${configured_domain}"; then
+                certbot delete --cert-name "${configured_domain}" --non-interactive 2>/dev/null || true
+            fi
+        fi
+        rm -rf "/etc/letsencrypt/live/${configured_domain}" \
+               "/etc/letsencrypt/archive/${configured_domain}" \
+               "/etc/letsencrypt/renewal/${configured_domain}.conf" 2>/dev/null || true
+    fi
+    if command -v nginx >/dev/null 2>&1; then
+        nginx -t >/dev/null 2>&1 && (systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true)
+    fi
+
+    if [ -n "$configured_port" ] && [[ "$configured_port" =~ ^[0-9]+$ ]] && [ "$configured_port" != "22" ] && [ "$configured_port" != "80" ] && [ "$configured_port" != "443" ]; then
+        if command -v ufw >/dev/null 2>&1; then
+            ufw delete allow "${configured_port}/tcp" 2>/dev/null || true
+        fi
+        if command -v firewall-cmd >/dev/null 2>&1; then
+            firewall-cmd --permanent --remove-port="${configured_port}/tcp" 2>/dev/null || true
+            firewall-cmd --reload 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[4/5] حذف فایل swap موقت بیلد (در صورت وجود)...${NC}"
+    if [ -f /swapfile_mehdesk ]; then
+        swapoff /swapfile_mehdesk 2>/dev/null || true
+        rm -f /swapfile_mehdesk 2>/dev/null || true
+    fi
+    if [ -f /etc/fstab ]; then
+        sed -i '\|/swapfile_mehdesk|d' /etc/fstab 2>/dev/null || true
+    fi
+
+    echo -e "${CYAN}[5/5] پاکسازی کامل پوشه‌های برنامه و فایل‌های موقت...${NC}"
+    rm -rf "${INSTALL_DIR}" "/usr/local/mehdesk" /var/log/mehdesk* /tmp/mehdesk* /tmp/anydesk* 2>/dev/null || true
+    rm -rf /root/.config/com.mehdesk.remotehub.portable \
+           /root/.local/share/com.mehdesk.remotehub.portable \
+           /root/.cache/com.mehdesk.remotehub.portable 2>/dev/null || true
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        local user_home
+        user_home=$(eval echo "~${SUDO_USER}" 2>/dev/null || true)
+        if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+            rm -rf "${user_home}/.config/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.local/share/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.cache/com.mehdesk.remotehub.portable" 2>/dev/null || true
+        fi
+    fi
+    rm -f /usr/local/bin/mehdesk /usr/bin/mehdesk 2>/dev/null || true
+    hash -r 2>/dev/null || true
 
     echo -e "\n${GREEN}${BOLD}===============================================================${NC}"
-    echo -e "${GREEN}  🗑️ AnyDesk Remote Hub با موفقیت از سرور حذف شد.${NC}"
-    echo -e "${YELLOW}  نسخه پشتیبان اضطراری در مسیر ${BACKUP_DIR} و بات‌های بله/تلگرام محفوظ است.${NC}"
+    echo -e "${GREEN}  🗑️ پاکسازی کامل با موفقیت انجام شد و هیچ فایل یا سرویسی باقی نماند.${NC}"
     echo -e "${GREEN}===============================================================${NC}"
 }
 
@@ -530,6 +621,13 @@ main_menu() {
         read -r
     done
 }
+
+if [[ "${1:-}" =~ ^(--uninstall|-u|uninstall)$ ]]; then
+    show_banner
+    check_root
+    option_uninstall "$([[ "${2:-}" =~ ^(-y|--yes)$ ]] && echo "true" || echo "false")"
+    exit 0
+fi
 
 # Run Main Menu
 main_menu

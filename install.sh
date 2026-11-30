@@ -120,7 +120,167 @@ NC='\033[0m'
 
 INSTALL_DIR="/usr/local/mehdesk"
 SERVICE_NAME="mehdesk"
+CLI_COMMAND="/usr/local/bin/mehdesk"
 REPO_URL="https://github.com/meh732/mehdesk.git"
+
+if [ "$EUID" -ne 0 ]; then
+    echo -e "${RED}[ERROR] Please run 'mehdesk' with root privileges:${NC}"
+    echo -e "${YELLOW}sudo mehdesk $*${NC}"
+    exit 1
+fi
+
+perform_full_uninstall() {
+    local skip_confirm="${1:-false}"
+    if [ "$skip_confirm" != "true" ]; then
+        echo -e "\n${RED}${BOLD}=== Complete Uninstall of meh desk ===${NC}"
+        echo -e "${YELLOW}This will permanently remove:${NC}"
+        echo -e "  - Systemd service (${SERVICE_NAME}) & running processes"
+        echo -e "  - Application files, backups & .env (${INSTALL_DIR})"
+        echo -e "  - CLI management tool (${CLI_COMMAND})"
+        echo -e "  - Nginx reverse proxy configs & SSL certificate (if configured)"
+        echo -e "  - Custom firewall port rule & Tauri build swapfile (/swapfile_mehdesk)"
+        echo ""
+        read -p "Are you sure you want to completely remove meh desk? [y/N]: " confirm
+        if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+            echo -e "${CYAN}Uninstall cancelled.${NC}"
+            return 1
+        fi
+    fi
+
+    set +e
+
+    local configured_port=""
+    local configured_domain=""
+    if [ -f "${INSTALL_DIR}/.env" ]; then
+        configured_port=$(grep -E '^PORT=' "${INSTALL_DIR}/.env" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+        configured_domain=$(grep -E '^DOMAIN=' "${INSTALL_DIR}/.env" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+    fi
+    if [ -z "$configured_port" ] && [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
+        configured_port=$(grep -E 'PORT=' "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null | sed -E 's/.*PORT=([0-9]+).*/\1/' | head -n 1)
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/sites-available/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/sites-available/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/conf.d/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/conf.d/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ "$configured_domain" = "_" ] || [ "$configured_domain" = "localhost" ]; then
+        configured_domain=""
+    fi
+
+    cd /tmp 2>/dev/null || cd /
+
+    echo -e "\n${CYAN}[1/7] Stopping and removing Systemd services & processes...${NC}"
+    for svc in "${SERVICE_NAME}" "anydesk-remote"; do
+        systemctl stop "${svc}" 2>/dev/null || true
+        systemctl disable "${svc}" 2>/dev/null || true
+        systemctl kill "${svc}" 2>/dev/null || true
+        rm -f "/etc/systemd/system/${svc}.service" \
+              "/etc/systemd/system/multi-user.target.wants/${svc}.service" \
+              "/lib/systemd/system/${svc}.service" \
+              "/usr/lib/systemd/system/${svc}.service" 2>/dev/null || true
+        rm -rf "/etc/systemd/system/${svc}.service.d" 2>/dev/null || true
+        systemctl reset-failed "${svc}" 2>/dev/null || true
+    done
+    systemctl daemon-reload 2>/dev/null || true
+
+    pkill -9 -f "${INSTALL_DIR}/dist/server" 2>/dev/null || true
+    pkill -9 -f "${INSTALL_DIR}/server.ts" 2>/dev/null || true
+    pkill -9 -f "mehdesk-agent-linux" 2>/dev/null || true
+    pkill -9 -f "/opt/anydesk-remote" 2>/dev/null || true
+
+    echo -e "${CYAN}[2/7] Removing Nginx configs & SSL certificates...${NC}"
+    rm -f /etc/nginx/sites-available/mehdesk.conf \
+          /etc/nginx/sites-enabled/mehdesk.conf \
+          /etc/nginx/conf.d/mehdesk.conf 2>/dev/null || true
+
+    if [ -n "$configured_domain" ]; then
+        if [ -f "/etc/nginx/sites-available/${configured_domain}.conf" ] && grep -qE "127\.0\.0\.1:${configured_port:-3000}|mehdesk" "/etc/nginx/sites-available/${configured_domain}.conf" 2>/dev/null; then
+            rm -f "/etc/nginx/sites-available/${configured_domain}.conf" \
+                  "/etc/nginx/sites-enabled/${configured_domain}.conf" \
+                  "/etc/nginx/conf.d/${configured_domain}.conf" 2>/dev/null || true
+        fi
+        if command -v certbot >/dev/null 2>&1; then
+            if certbot certificates 2>/dev/null | grep -q "Certificate Name: ${configured_domain}"; then
+                certbot delete --cert-name "${configured_domain}" --non-interactive 2>/dev/null || true
+            fi
+        fi
+        rm -rf "/etc/letsencrypt/live/${configured_domain}" \
+               "/etc/letsencrypt/archive/${configured_domain}" \
+               "/etc/letsencrypt/renewal/${configured_domain}.conf" 2>/dev/null || true
+    fi
+
+    if command -v nginx >/dev/null 2>&1; then
+        nginx -t >/dev/null 2>&1 && (systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true)
+    fi
+
+    echo -e "${CYAN}[3/7] Cleaning firewall rules...${NC}"
+    if [ -n "$configured_port" ] && [[ "$configured_port" =~ ^[0-9]+$ ]] && [ "$configured_port" != "22" ] && [ "$configured_port" != "80" ] && [ "$configured_port" != "443" ]; then
+        if command -v ufw >/dev/null 2>&1; then
+            ufw delete allow "${configured_port}/tcp" 2>/dev/null || true
+        fi
+        if command -v firewall-cmd >/dev/null 2>&1; then
+            firewall-cmd --permanent --remove-port="${configured_port}/tcp" 2>/dev/null || true
+            firewall-cmd --reload 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[4/7] Removing Tauri build swapfile (if present)...${NC}"
+    if [ -f /swapfile_mehdesk ]; then
+        swapoff /swapfile_mehdesk 2>/dev/null || true
+        rm -f /swapfile_mehdesk 2>/dev/null || true
+    fi
+    if [ -f /etc/fstab ]; then
+        sed -i '\|/swapfile_mehdesk|d' /etc/fstab 2>/dev/null || true
+    fi
+
+    echo -e "${CYAN}[5/7] Removing installation files, caches, logs & legacy directories...${NC}"
+    rm -rf "${INSTALL_DIR}" 2>/dev/null || true
+    rm -rf "/opt/anydesk-remote" 2>/dev/null || true
+    rm -rf /var/log/mehdesk* /tmp/mehdesk* /tmp/anydesk* 2>/dev/null || true
+    rm -rf /root/.config/com.mehdesk.remotehub.portable \
+           /root/.local/share/com.mehdesk.remotehub.portable \
+           /root/.cache/com.mehdesk.remotehub.portable 2>/dev/null || true
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        local user_home
+        user_home=$(eval echo "~${SUDO_USER}" 2>/dev/null || true)
+        if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+            rm -rf "${user_home}/.config/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.local/share/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.cache/com.mehdesk.remotehub.portable" 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[6/7] Removing CLI management command (${CLI_COMMAND})...${NC}"
+    rm -f "${CLI_COMMAND}" /usr/bin/mehdesk 2>/dev/null || true
+    hash -r 2>/dev/null || true
+
+    echo -e "${CYAN}[7/7] Verifying complete removal...${NC}"
+    local leftovers=0
+    [ -d "${INSTALL_DIR}" ] && leftovers=1
+    [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ] && leftovers=1
+    [ -f "${CLI_COMMAND}" ] && leftovers=1
+    [ -f "/etc/nginx/sites-available/mehdesk.conf" ] && leftovers=1
+    [ -f "/etc/nginx/sites-enabled/mehdesk.conf" ] && leftovers=1
+    [ -f "/etc/nginx/conf.d/mehdesk.conf" ] && leftovers=1
+    [ -f "/swapfile_mehdesk" ] && leftovers=1
+
+    if [ "$leftovers" -eq 0 ]; then
+        echo -e "\n${GREEN}${BOLD}✔ meh desk has been completely uninstalled with zero leftover files or services.${NC}"
+    else
+        echo -e "\n${YELLOW}[WARN] Uninstall finished, though some locked artifacts could not be removed.${NC}"
+    fi
+    return 0
+}
+
+case "${1:-}" in
+    --uninstall|-u|uninstall)
+        if perform_full_uninstall "$([[ "${2:-}" =~ ^(-y|--yes)$ ]] && echo "true" || echo "false")"; then
+            exit 0
+        fi
+        exit 1
+        ;;
+esac
 
 show_menu() {
     clear
@@ -256,17 +416,10 @@ show_menu() {
             show_menu
             ;;
         9)
-            read -p "Are you sure you want to completely remove meh desk? [y/N]: " confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                systemctl stop ${SERVICE_NAME} || true
-                systemctl disable ${SERVICE_NAME} || true
-                rm -f /etc/systemd/system/${SERVICE_NAME}.service
-                systemctl daemon-reload
-                rm -rf "${INSTALL_DIR}"
-                rm -f "${CLI_COMMAND}"
-                echo -e "${GREEN}meh desk has been completely uninstalled from your server.${NC}"
+            if perform_full_uninstall; then
                 exit 0
             fi
+            sleep 1
             show_menu
             ;;
         0)
@@ -602,6 +755,152 @@ EOF
     echo -e "${WHITE}Type ${GREEN}mehdesk${WHITE} anywhere in your shell to open the management console.${NC}\n"
 }
 
+perform_full_uninstall() {
+    local skip_confirm="${1:-false}"
+    if [ "$skip_confirm" != "true" ]; then
+        echo -e "\n${RED}${BOLD}=== Complete Uninstall of meh desk ===${NC}"
+        echo -e "${YELLOW}This will permanently remove:${NC}"
+        echo -e "  - Systemd service (${SERVICE_NAME}) & running processes"
+        echo -e "  - Application files, backups & .env (${INSTALL_DIR})"
+        echo -e "  - CLI management tool (${CLI_COMMAND})"
+        echo -e "  - Nginx reverse proxy configs & SSL certificate (if configured)"
+        echo -e "  - Custom firewall port rule & Tauri build swapfile (/swapfile_mehdesk)"
+        echo ""
+        read -p "Are you sure you want to completely remove meh desk? [y/N]: " confirm
+        if [[ ! "$confirm" =~ ^[Yy]([Ee][Ss])?$ ]]; then
+            echo -e "${CYAN}Uninstall cancelled.${NC}"
+            return 1
+        fi
+    fi
+
+    # Do not abort mid-cleanup if a service/rule/cert does not exist
+    set +e
+
+    local configured_port=""
+    local configured_domain=""
+    if [ -f "${INSTALL_DIR}/.env" ]; then
+        configured_port=$(grep -E '^PORT=' "${INSTALL_DIR}/.env" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+        configured_domain=$(grep -E '^DOMAIN=' "${INSTALL_DIR}/.env" 2>/dev/null | head -n 1 | cut -d'=' -f2- | tr -d '"'\''[:space:]')
+    fi
+    if [ -z "$configured_port" ] && [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ]; then
+        configured_port=$(grep -E 'PORT=' "/etc/systemd/system/${SERVICE_NAME}.service" 2>/dev/null | sed -E 's/.*PORT=([0-9]+).*/\1/' | head -n 1)
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/sites-available/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/sites-available/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ -z "$configured_domain" ] && [ -f "/etc/nginx/conf.d/mehdesk.conf" ]; then
+        configured_domain=$(grep -m 1 "server_name" /etc/nginx/conf.d/mehdesk.conf 2>/dev/null | awk '{print $2}' | tr -d ';[:space:]')
+    fi
+    if [ "$configured_domain" = "_" ] || [ "$configured_domain" = "localhost" ]; then
+        configured_domain=""
+    fi
+
+    # Leave INSTALL_DIR before deleting it
+    cd /tmp 2>/dev/null || cd /
+
+    echo -e "\n${CYAN}[1/7] Stopping and removing Systemd services & processes...${NC}"
+    for svc in "${SERVICE_NAME}" "anydesk-remote"; do
+        systemctl stop "${svc}" 2>/dev/null || true
+        systemctl disable "${svc}" 2>/dev/null || true
+        systemctl kill "${svc}" 2>/dev/null || true
+        rm -f "/etc/systemd/system/${svc}.service" \
+              "/etc/systemd/system/multi-user.target.wants/${svc}.service" \
+              "/lib/systemd/system/${svc}.service" \
+              "/usr/lib/systemd/system/${svc}.service" 2>/dev/null || true
+        rm -rf "/etc/systemd/system/${svc}.service.d" 2>/dev/null || true
+        systemctl reset-failed "${svc}" 2>/dev/null || true
+    done
+    systemctl daemon-reload 2>/dev/null || true
+
+    pkill -9 -f "${INSTALL_DIR}/dist/server" 2>/dev/null || true
+    pkill -9 -f "${INSTALL_DIR}/server.ts" 2>/dev/null || true
+    pkill -9 -f "mehdesk-agent-linux" 2>/dev/null || true
+    pkill -9 -f "/opt/anydesk-remote" 2>/dev/null || true
+
+    echo -e "${CYAN}[2/7] Removing Nginx configs & SSL certificates...${NC}"
+    rm -f /etc/nginx/sites-available/mehdesk.conf \
+          /etc/nginx/sites-enabled/mehdesk.conf \
+          /etc/nginx/conf.d/mehdesk.conf 2>/dev/null || true
+
+    if [ -n "$configured_domain" ]; then
+        if [ -f "/etc/nginx/sites-available/${configured_domain}.conf" ] && grep -qE "127\.0\.0\.1:${configured_port:-3000}|mehdesk" "/etc/nginx/sites-available/${configured_domain}.conf" 2>/dev/null; then
+            rm -f "/etc/nginx/sites-available/${configured_domain}.conf" \
+                  "/etc/nginx/sites-enabled/${configured_domain}.conf" \
+                  "/etc/nginx/conf.d/${configured_domain}.conf" 2>/dev/null || true
+        fi
+        if command -v certbot >/dev/null 2>&1; then
+            if certbot certificates 2>/dev/null | grep -q "Certificate Name: ${configured_domain}"; then
+                certbot delete --cert-name "${configured_domain}" --non-interactive 2>/dev/null || true
+            fi
+        fi
+        rm -rf "/etc/letsencrypt/live/${configured_domain}" \
+               "/etc/letsencrypt/archive/${configured_domain}" \
+               "/etc/letsencrypt/renewal/${configured_domain}.conf" 2>/dev/null || true
+    fi
+
+    if command -v nginx >/dev/null 2>&1; then
+        nginx -t >/dev/null 2>&1 && (systemctl reload nginx 2>/dev/null || systemctl restart nginx 2>/dev/null || true)
+    fi
+
+    echo -e "${CYAN}[3/7] Cleaning firewall rules...${NC}"
+    if [ -n "$configured_port" ] && [[ "$configured_port" =~ ^[0-9]+$ ]] && [ "$configured_port" != "22" ] && [ "$configured_port" != "80" ] && [ "$configured_port" != "443" ]; then
+        if command -v ufw >/dev/null 2>&1; then
+            ufw delete allow "${configured_port}/tcp" 2>/dev/null || true
+        fi
+        if command -v firewall-cmd >/dev/null 2>&1; then
+            firewall-cmd --permanent --remove-port="${configured_port}/tcp" 2>/dev/null || true
+            firewall-cmd --reload 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[4/7] Removing Tauri build swapfile (if present)...${NC}"
+    if [ -f /swapfile_mehdesk ]; then
+        swapoff /swapfile_mehdesk 2>/dev/null || true
+        rm -f /swapfile_mehdesk 2>/dev/null || true
+    fi
+    if [ -f /etc/fstab ]; then
+        sed -i '\|/swapfile_mehdesk|d' /etc/fstab 2>/dev/null || true
+    fi
+
+    echo -e "${CYAN}[5/7] Removing installation files, caches, logs & legacy directories...${NC}"
+    rm -rf "${INSTALL_DIR}" 2>/dev/null || true
+    rm -rf "/opt/anydesk-remote" 2>/dev/null || true
+    rm -rf /var/log/mehdesk* /tmp/mehdesk* /tmp/anydesk* 2>/dev/null || true
+    rm -rf /root/.config/com.mehdesk.remotehub.portable \
+           /root/.local/share/com.mehdesk.remotehub.portable \
+           /root/.cache/com.mehdesk.remotehub.portable 2>/dev/null || true
+    if [ -n "${SUDO_USER:-}" ] && [ "${SUDO_USER}" != "root" ]; then
+        local user_home
+        user_home=$(eval echo "~${SUDO_USER}" 2>/dev/null || true)
+        if [ -n "$user_home" ] && [ -d "$user_home" ]; then
+            rm -rf "${user_home}/.config/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.local/share/com.mehdesk.remotehub.portable" \
+                   "${user_home}/.cache/com.mehdesk.remotehub.portable" 2>/dev/null || true
+        fi
+    fi
+
+    echo -e "${CYAN}[6/7] Removing CLI management command (${CLI_COMMAND})...${NC}"
+    rm -f "${CLI_COMMAND}" /usr/bin/mehdesk 2>/dev/null || true
+    hash -r 2>/dev/null || true
+
+    echo -e "${CYAN}[7/7] Verifying complete removal...${NC}"
+    local leftovers=0
+    [ -d "${INSTALL_DIR}" ] && leftovers=1
+    [ -f "/etc/systemd/system/${SERVICE_NAME}.service" ] && leftovers=1
+    [ -f "${CLI_COMMAND}" ] && leftovers=1
+    [ -f "/etc/nginx/sites-available/mehdesk.conf" ] && leftovers=1
+    [ -f "/etc/nginx/sites-enabled/mehdesk.conf" ] && leftovers=1
+    [ -f "/etc/nginx/conf.d/mehdesk.conf" ] && leftovers=1
+    [ -f "/swapfile_mehdesk" ] && leftovers=1
+
+    if [ "$leftovers" -eq 0 ]; then
+        echo -e "\n${GREEN}${BOLD}✔ meh desk has been completely uninstalled with zero leftover files or services.${NC}\n"
+    else
+        echo -e "\n${YELLOW}[WARN] Uninstall finished, though some locked artifacts could not be removed.${NC}\n"
+    fi
+    return 0
+}
+
 # Main Interactive Menu Entrypoint
 main_interactive_menu() {
     show_logo
@@ -749,16 +1048,7 @@ main_interactive_menu() {
             fi
             ;;
         10)
-            read -p "Are you sure you want to remove meh desk? [y/N]: " confirm
-            if [[ "$confirm" =~ ^[Yy]$ ]]; then
-                systemctl stop ${SERVICE_NAME} || true
-                systemctl disable ${SERVICE_NAME} || true
-                rm -f /etc/systemd/system/${SERVICE_NAME}.service
-                systemctl daemon-reload
-                rm -rf "${INSTALL_DIR}"
-                rm -f "${CLI_COMMAND}"
-                echo -e "${GREEN}meh desk uninstalled.${NC}"
-            fi
+            perform_full_uninstall || true
             ;;
         0)
             exit 0
@@ -769,6 +1059,17 @@ main_interactive_menu() {
             ;;
     esac
 }
+
+# Support direct CLI uninstall invocation: bash install.sh --uninstall [-y]
+case "${1:-}" in
+    --uninstall|-u|uninstall)
+        show_logo
+        check_root
+        detect_os
+        perform_full_uninstall "$([[ "${2:-}" =~ ^(-y|--yes)$ ]] && echo "true" || echo "false")"
+        exit 0
+        ;;
+esac
 
 # Run the interactive menu
 main_interactive_menu
